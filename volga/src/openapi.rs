@@ -16,11 +16,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
-use volga_open_api::ui_html;
 
 pub use volga_open_api::{
     ConstraintTarget, FieldConstraint, InputKind, OpenApiConfig, OpenApiDocument, OpenApiRegistry,
-    OpenApiRouteConfig, OpenApiSchema, OpenApiSpec, SchemaConstraint, UndescribedInput,
+    OpenApiRouteConfig, OpenApiSchema, OpenApiSpec, OpenApiUi, SchemaConstraint, UndescribedInput,
 };
 
 pub(super) const OPEN_API_NOT_EXPOSED_WARN: &str =
@@ -657,7 +656,8 @@ impl App {
         self
     }
 
-    /// Registers the OpenAPI JSON endpoint.
+    /// Registers the OpenAPI JSON endpoint, and the UI page with [`OpenApiConfig::with_ui`]:
+    /// Swagger UI, or the UI selected with [`OpenApiConfig::with_ui_kind`].
     pub fn use_open_api(&mut self) -> &mut Self {
         let (Some(registry), Some(config)) =
             (self.openapi.registry.clone(), &mut self.openapi.config)
@@ -691,7 +691,10 @@ impl App {
         }
 
         if config.ui_enabled() {
-            let html = ui_html(registry.specs(), config.title());
+            let html =
+                config
+                    .ui_kind()
+                    .html(registry.specs(), config.title(), config.ui_assets_url());
             let etag = create_etag(html.as_bytes());
             let cache_control = create_ui_cache_control();
 

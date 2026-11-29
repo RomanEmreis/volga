@@ -1,5 +1,7 @@
 //! Types and utils for OpenAPI configuration.
 
+use super::ui::OpenApiUi;
+
 pub(super) const DEFAULT_SPEC_PATH: &str = "/openapi.json";
 const DEFAULT_SPEC_NAME: &str = "v1";
 const DEFAULT_UI_PATH: &str = "/openapi";
@@ -20,6 +22,8 @@ pub struct OpenApiConfig {
     pub(super) specs: Vec<OpenApiSpec>,
     pub(super) ui_enabled: bool,
     pub(super) ui_path: String,
+    pub(super) ui_kind: OpenApiUi,
+    pub(super) ui_assets_url: Option<String>,
 }
 
 /// OpenAPI spec
@@ -42,6 +46,8 @@ impl Default for OpenApiConfig {
             specs: vec![OpenApiSpec::default()],
             ui_enabled: false,
             ui_path: DEFAULT_UI_PATH.to_string(),
+            ui_kind: OpenApiUi::default(),
+            ui_assets_url: None,
         }
     }
 }
@@ -131,6 +137,8 @@ impl OpenApiConfig {
 
     /// Enables or disables the OpenAPI UI.
     ///
+    /// The UI is Swagger UI unless [`with_ui_kind`](Self::with_ui_kind) selects another.
+    ///
     /// Default: `false`
     pub fn with_ui(mut self) -> Self {
         self.ui_enabled = true;
@@ -142,6 +150,55 @@ impl OpenApiConfig {
     /// Default: `/openapi`
     pub fn with_ui_path(mut self, path: impl Into<String>) -> Self {
         self.ui_path = path.into();
+        self
+    }
+
+    /// Selects which UI renders the documents.
+    ///
+    /// It does not enable the UI, [`with_ui`](Self::with_ui) does, so a config file that keeps
+    /// the UI off (`ui_enabled = false`) keeps it off whatever the kind.
+    ///
+    /// Default: [`OpenApiUi::Swagger`]
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiConfig, OpenApiUi};
+    ///
+    /// let config = OpenApiConfig::new()
+    ///     .with_ui()
+    ///     .with_ui_kind(OpenApiUi::Scalar);
+    ///
+    /// assert_eq!(config.ui_kind(), OpenApiUi::Scalar);
+    /// ```
+    pub fn with_ui_kind(mut self, kind: OpenApiUi) -> Self {
+        self.ui_kind = kind;
+        self
+    }
+
+    /// Sets the base URL the UI loads its files from, in place of jsDelivr.
+    ///
+    /// The UI loads the files of its package from this URL, under the names they have
+    /// there, so serving a copy of the package's folder - with the static file server, say -
+    /// is all it takes to run the UI with no CDN. The files are listed on each
+    /// [`OpenApiUi`] variant.
+    ///
+    /// Default: jsDelivr, at the version the selected [`OpenApiUi`] names
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiConfig, OpenApiUi};
+    ///
+    /// // `/assets/scalar/standalone.js` is `dist/browser/standalone.js`
+    /// // of `@scalar/api-reference`
+    /// let config = OpenApiConfig::new()
+    ///     .with_ui()
+    ///     .with_ui_kind(OpenApiUi::Scalar)
+    ///     .with_ui_assets_url("/assets/scalar");
+    ///
+    /// assert_eq!(config.ui_assets_url(), Some("/assets/scalar"));
+    /// ```
+    pub fn with_ui_assets_url(mut self, url: impl Into<String>) -> Self {
+        self.ui_assets_url = Some(url.into());
         self
     }
 
@@ -164,11 +221,22 @@ impl OpenApiConfig {
     pub fn ui_path(&self) -> &str {
         &self.ui_path
     }
+
+    /// Returns the UI that renders the documents.
+    pub fn ui_kind(&self) -> OpenApiUi {
+        self.ui_kind
+    }
+
+    /// Returns the base URL the UI loads its files from, if it is not jsDelivr.
+    pub fn ui_assets_url(&self) -> Option<&str> {
+        self.ui_assets_url.as_deref()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_SPEC_PATH, OpenApiConfig, OpenApiSpec};
+    use crate::OpenApiUi;
 
     #[test]
     fn default_config_contains_single_default_spec_and_ui_disabled() {
@@ -180,6 +248,47 @@ mod tests {
         assert_eq!(config.specs()[0].spec_path, DEFAULT_SPEC_PATH);
         assert!(!config.ui_enabled());
         assert_eq!(config.ui_path(), "/openapi");
+        assert_eq!(config.ui_kind(), OpenApiUi::Swagger);
+        assert_eq!(config.ui_assets_url(), None);
+    }
+
+    #[test]
+    fn with_ui_kind_selects_the_ui_without_enabling_it() {
+        let config = OpenApiConfig::new().with_ui_kind(OpenApiUi::Scalar);
+
+        assert_eq!(config.ui_kind(), OpenApiUi::Scalar);
+        assert!(!config.ui_enabled());
+
+        let config = config.with_ui();
+        assert_eq!(config.ui_kind(), OpenApiUi::Scalar);
+        assert!(config.ui_enabled());
+    }
+
+    #[test]
+    fn with_ui_assets_url_sets_the_base_url() {
+        let config = OpenApiConfig::new().with_ui_assets_url("/assets/swagger");
+
+        assert_eq!(config.ui_assets_url(), Some("/assets/swagger"));
+        assert_eq!(config.ui_kind(), OpenApiUi::Swagger);
+    }
+
+    #[test]
+    fn ui_kind_and_assets_url_deserialize_from_config() {
+        let config: OpenApiConfig = serde_json::from_str(
+            r#"{ "ui_enabled": true, "ui_kind": "scalar", "ui_assets_url": "/assets/scalar" }"#,
+        )
+        .expect("valid config");
+
+        assert!(config.ui_enabled());
+        assert_eq!(config.ui_kind(), OpenApiUi::Scalar);
+        assert_eq!(config.ui_assets_url(), Some("/assets/scalar"));
+
+        let config: OpenApiConfig =
+            serde_json::from_str(r#"{ "ui_kind": "swagger" }"#).expect("valid config");
+        assert_eq!(config.ui_kind(), OpenApiUi::Swagger);
+        assert_eq!(config.ui_assets_url(), None);
+
+        assert!(serde_json::from_str::<OpenApiConfig>(r#"{ "ui_kind": "redoc" }"#).is_err());
     }
 
     #[test]

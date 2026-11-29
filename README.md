@@ -42,7 +42,7 @@ Volga is a good fit if you:
 ### Batteries included
 Each of these is a Cargo feature, so only what you enable is compiled in:
 
-- OpenAPI 3 documents and Swagger UI
+- OpenAPI 3 documents with Swagger UI or Scalar
 - Authentication: JWT bearer, Basic, and end-to-end OAuth 2.1/OIDC
 - TLS with HSTS and HTTPS redirection
 - Rate limiting, CORS, response compression and request decompression
