@@ -16,6 +16,7 @@ async fn main() -> std::io::Result<()> {
             .with_description("Demonstration of Open API with Volga")
             .with_version("1.0.0")
             .with_specs(["v1", "v2"])
+            // .with_ui_kind(volga::openapi::OpenApiUi::Scalar) // Scalar API Reference
             .with_ui()
     });
 

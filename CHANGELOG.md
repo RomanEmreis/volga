@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# Unreleased
+
+## Added
+* `OpenApiConfig::with_ui_kind` selects the UI that `use_open_api` serves: `OpenApiUi::Swagger`, the default, or `OpenApiUi::Scalar`, the Scalar API Reference 1.85.0, which lists every spec as a source of its own. `with_ui` still enables the UI, and `with_ui_kind` alone does not, so a config file with `ui_enabled = false` keeps it off. The Scalar page turns off its AI agent, which uploads the document to Scalar with the first message, its developer tools and its telemetry, and sets no proxy, so test requests go from the browser to the API directly.
+* `OpenApiConfig::with_ui_assets_url` loads the files of the UI from a base URL of your own instead of jsDelivr, under the names they have in their package, so a copy of the package's folder served with the static file server runs the UI with no CDN. `ui_kind` and `ui_assets_url` in the `[openapi]` section of a config file set both. `OpenApiUi::html` generates the page of either UI for use elsewhere.
+
+## Fixed
+* The Swagger UI page wrote the names and paths of the specs into its inline script as JSON strings, which do not escape `<`, so a name or path holding `</script>` ended the script. `<`, `>` and `&` are written as JSON escapes now, in the Scalar page as well.
+
 # 0.15.1
 
 ## Added

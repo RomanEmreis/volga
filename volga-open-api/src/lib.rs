@@ -22,5 +22,5 @@ pub use {
     registry::OpenApiRegistry,
     route::{ConstraintTarget, InputKind, IntoStatusCode, OpenApiRouteConfig, UndescribedInput},
     schema::{FieldConstraint, OpenApiSchema, SchemaConstraint},
-    ui::ui_html,
+    ui::{OpenApiUi, ui_html},
 };

@@ -547,6 +547,25 @@ mod tests {
         App::new().with_config(|cfg| cfg.with_file(&path));
     }
 
+    #[cfg(feature = "openapi")]
+    #[test]
+    fn openapi_ui_kind_and_assets_url_applied_from_config() {
+        let file = write_toml(
+            "[openapi]\n\
+             ui_enabled = true\n\
+             ui_kind = \"scalar\"\n\
+             ui_assets_url = \"/assets/scalar\"\n",
+        );
+        let path = file.path().to_str().unwrap().to_owned();
+
+        let app = App::new().with_config(|cfg| cfg.with_file(&path));
+
+        let config = app.openapi.config.as_ref().unwrap();
+        assert!(config.ui_enabled());
+        assert_eq!(config.ui_kind(), crate::openapi::OpenApiUi::Scalar);
+        assert_eq!(config.ui_assets_url(), Some("/assets/scalar"));
+    }
+
     #[cfg(feature = "middleware")]
     #[test]
     fn cors_section_applied_from_config() {
