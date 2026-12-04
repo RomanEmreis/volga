@@ -14,8 +14,13 @@ use crate::middleware::{HttpContext, NextFn};
 pub(crate) type RouteHandler = Arc<dyn Handler + Send + Sync>;
 
 pub(crate) trait Handler {
+    /// Calls the handler for `req`
+    ///
+    /// Takes the handler's `Arc`, which routing clones for the request anyway, so the future
+    /// returned owns what it calls. A future borrowing the handler had to be awaited inside one
+    /// that owned it, and that one kept `req` after moving it on.
     #[cfg(not(feature = "middleware"))]
-    fn call(&self, req: HttpRequest) -> BoxFuture<'_, HttpResult>;
+    fn call(self: Arc<Self>, req: HttpRequest) -> BoxFuture<'static, HttpResult>;
 
     /// Turns the handler into the [`NextFn`] a route's middleware chain ends in
     ///
@@ -241,7 +246,7 @@ where
 {
     #[inline]
     #[cfg(not(feature = "middleware"))]
-    fn call(&self, req: HttpRequest) -> BoxFuture<'_, HttpResult> {
+    fn call(self: Arc<Self>, req: HttpRequest) -> BoxFuture<'static, HttpResult> {
         Box::pin(async move {
             let args = Args::from_request(req).await?;
             self.func.call(args).await.into_response()

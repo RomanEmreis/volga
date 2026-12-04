@@ -170,7 +170,7 @@ fn dispatch(
     env: &AppEnv,
     cancellation_token: CancellationToken,
     shutdown: Arc<ShutdownHandle>,
-) -> impl Future<Output = HttpResult> + Send + use<> {
+) -> impl Future<Output = HttpResult> + Send {
     {
         let headers = request.headers();
 
@@ -276,11 +276,7 @@ fn dispatch(
                 body_limit,
             )
         }
-        FindResult::RouteNotFound => (
-            Terminal::Fallback(pipeline.fallback_handler().clone()),
-            PathArgs::new(),
-            None,
-        ),
+        FindResult::RouteNotFound => (Terminal::Fallback, PathArgs::new(), None),
         FindResult::MethodNotFound(allowed) => {
             (Terminal::MethodNotAllowed(allowed), PathArgs::new(), None)
         }
@@ -331,12 +327,10 @@ fn dispatch(
     #[cfg(not(feature = "middleware"))]
     let response = match terminal {
         Terminal::Route(route_pipeline) | Terminal::GroupFallback(route_pipeline) => {
-            Either::Left(Either::Left(route_pipeline.call(request)))
+            Either::Left(route_pipeline.call(request))
         }
-        // The future of the fallback borrows it, so it goes with the fallback it borrows
-        Terminal::Fallback(fallback) => {
-            Either::Left(Either::Right(async move { fallback.call(request).await }))
-        }
+        // Its future borrows the fallback, which lives as long as the application
+        Terminal::Fallback => Either::Left(pipeline.fallback_handler().call(request)),
         Terminal::MethodNotAllowed(allowed) => Either::Right(ready(Err(
             crate::app::pipeline::method_not_allowed(Some(&allowed)),
         ))),

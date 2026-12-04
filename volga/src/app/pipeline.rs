@@ -34,7 +34,13 @@ pub(crate) enum Terminal {
     Route(RoutePipeline),
 
     /// No route matched the path: the application fallback answers.
+    #[cfg(feature = "middleware")]
     Fallback(PipelineFallbackHandler),
+
+    /// No route matched the path: the application fallback answers. It is called where it
+    /// is kept, in the pipeline, rather than cloned for the request
+    #[cfg(not(feature = "middleware"))]
+    Fallback,
 
     /// No route matched the path, and the route group claiming its prefix answers with its
     /// own fallback, through the group's middleware. It runs through a pipeline the way a

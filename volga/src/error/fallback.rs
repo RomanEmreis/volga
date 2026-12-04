@@ -71,8 +71,11 @@ where
 {
     #[inline]
     #[cfg(not(feature = "middleware"))]
-    fn call(&self, req: HttpRequest) -> BoxFuture<'_, HttpResult> {
-        FallbackHandler::call(self, req)
+    fn call(self: Arc<Self>, req: HttpRequest) -> BoxFuture<'static, HttpResult> {
+        Box::pin(async move {
+            let args = Self::args(req)?;
+            self.0.call(args).await.into_response()
+        })
     }
 
     #[cfg(feature = "middleware")]
