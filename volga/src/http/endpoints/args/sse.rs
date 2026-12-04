@@ -1,6 +1,6 @@
 //! Utilities for SSE (Server-Sent Events)
 
-use crate::{ByteStream, error::Error, utils::str::memchr_split};
+use crate::{ByteStream, error::Error, utils::str::memchr_split_lines};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream::{Stream, TryStream};
 use pin_project_lite::pin_project;
@@ -11,10 +11,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-const ID: &str = "id";
-const EVENT: &str = "event";
+const ID_PREFIX: &[u8] = b"id: ";
+const EVENT_PREFIX: &[u8] = b"event: ";
 const DATA_PREFIX: &[u8] = b"data: ";
 const DATA_LINE_BREAK: &[u8] = b"\ndata: ";
+const COMMENT_PREFIX: &[u8] = b": ";
 const RETRY: &[u8] = b"retry:";
 const ERROR: &str = "error";
 const NEW_LINE: u8 = b'\n';
@@ -132,6 +133,11 @@ macro_rules! sse_stream {
 
 /// Represents a single SSE message
 ///
+/// An event stream ends a line at `\n`, `\r` or `\r\n`, so a line break in a value would
+/// end its field and start another. `data` and comments are written one line of the value
+/// per line of the field, and the client joins the lines of `data` back with `\n`; `event`
+/// and `id` hold one line, and take a value up to its first line break.
+///
 /// # Example
 /// ```no_run
 /// use volga::http::sse::Message;
@@ -195,6 +201,9 @@ impl Message {
 
     /// Specifies a text `data` for a [`Message`]
     ///
+    /// Each line of `value`, split at `\n`, `\r` or `\r\n`, goes on a `data` line of its own,
+    /// and the client joins them back with `\n`.
+    ///
     /// # Example
     /// ```no_run
     /// use volga::http::sse::Message;
@@ -210,6 +219,8 @@ impl Message {
 
     /// Appends a text `data` to an existing data field in a [`Message`]
     ///
+    /// The lines of `value` are written as [`Message::data`] writes them.
+    ///
     /// # Example
     /// ```no_run
     /// use volga::http::sse::Message;
@@ -220,17 +231,9 @@ impl Message {
     /// ```
     #[inline]
     pub fn append(mut self, value: impl AsRef<[u8]>) -> Self {
-        let value = value.as_ref();
-
-        // Sized for one line, the usual case; each further line grows it by `data: \n`.
-        let mut buffer = BytesMut::with_capacity(DATA_PREFIX.len() + value.len() + 1);
-        buffer.extend_from_slice(DATA_PREFIX);
-        put_data_lines(&mut buffer, value);
-        buffer.put_u8(NEW_LINE);
-
         self.fields.push(SseField {
             kind: FieldKind::Data,
-            bytes: buffer.freeze(),
+            bytes: Self::lines_field(DATA_PREFIX, value.as_ref()),
         });
         self
     }
@@ -258,7 +261,7 @@ impl Message {
     #[inline]
     pub fn json<T: Serialize>(mut self, value: T) -> Self {
         // The value is serialized straight into the field, after its `data: `.
-        // Compact JSON has no raw `\n` to split the value at, see `SseJsonFormatter`.
+        // Compact JSON has no raw line break to split the value at, see `SseJsonFormatter`.
         let mut buffer = BytesMut::with_capacity(JSON_CAPACITY);
         buffer.extend_from_slice(DATA_PREFIX);
 
@@ -279,6 +282,8 @@ impl Message {
 
     /// Specifies the `event` field for a [`Message`]
     ///
+    /// The field holds one line: `name` is taken up to its first `\n` or `\r`.
+    ///
     /// # Example
     /// ```no_run
     /// use volga::http::sse::Message;
@@ -292,12 +297,14 @@ impl Message {
         self.remove_fields(FieldKind::Event);
         self.fields.push(SseField {
             kind: FieldKind::Event,
-            bytes: Self::field(EVENT, name),
+            bytes: Self::field(EVENT_PREFIX, name.as_bytes()),
         });
         self
     }
 
     /// Specifies the event `id` field for a [`Message`]
+    ///
+    /// The field holds one line: `value` is taken up to its first `\n` or `\r`.
     ///
     /// # Example
     /// ```no_run
@@ -313,7 +320,7 @@ impl Message {
         self.remove_fields(FieldKind::Id);
         self.fields.push(SseField {
             kind: FieldKind::Id,
-            bytes: Self::field(ID, value),
+            bytes: Self::field(ID_PREFIX, value.as_ref()),
         });
         self
     }
@@ -352,7 +359,8 @@ impl Message {
 
     /// Adds a new comment for a [`Message`].
     ///
-    /// Multiple calls add multiple comments
+    /// Multiple calls add multiple comments. Each line of `value`, split at `\n`, `\r` or
+    /// `\r\n`, goes on a comment line of its own.
     ///
     /// # Example
     /// ```no_run
@@ -367,7 +375,7 @@ impl Message {
     pub fn comment(mut self, value: impl AsRef<[u8]>) -> Self {
         self.fields.push(SseField {
             kind: FieldKind::Comment,
-            bytes: Self::field("", value),
+            bytes: Self::lines_field(COMMENT_PREFIX, value.as_ref()),
         });
         self
     }
@@ -378,45 +386,43 @@ impl Message {
         self.fields.retain(|field| field.kind != kind);
     }
 
-    /// Encodes bytes into SSE message format
+    /// Encodes a field of one line: `prefix`, then `value` up to its first line break.
     #[inline]
-    fn field(name: &str, value: impl AsRef<[u8]>) -> Bytes {
-        let value = value.as_ref();
-        let mut buffer = BytesMut::with_capacity(name.len() + value.len() + 3);
+    fn field(prefix: &[u8], value: &[u8]) -> Bytes {
+        let value = memchr::memchr2(b'\n', b'\r', value).map_or(value, |end| &value[..end]);
 
-        buffer.extend_from_slice(name.as_bytes());
-        buffer.put_u8(b':');
-        buffer.put_u8(b' ');
+        let mut buffer = BytesMut::with_capacity(prefix.len() + value.len() + 1);
+        buffer.extend_from_slice(prefix);
         buffer.extend_from_slice(value);
         buffer.put_u8(NEW_LINE);
 
         buffer.freeze()
     }
+
+    /// Encodes a field of as many lines as `value` has, each after `prefix`.
+    #[inline]
+    fn lines_field(prefix: &[u8], value: &[u8]) -> Bytes {
+        // Sized for one line, the usual case; each further line grows it by the prefix and `\n`.
+        let mut buffer = BytesMut::with_capacity(prefix.len() + value.len() + 1);
+        for line in memchr_split_lines(value) {
+            buffer.extend_from_slice(prefix);
+            buffer.extend_from_slice(line);
+            buffer.put_u8(NEW_LINE);
+        }
+
+        buffer.freeze()
+    }
 }
 
-/// Puts the lines of `value`, split at `\n`, into `buffer`, each but the first after a
-/// `\ndata: `. The caller writes the `data: ` of the first line and the `\n` of the last.
-#[inline]
-fn put_data_lines(buffer: &mut BytesMut, value: &[u8]) {
-    let mut lines = memchr_split(NEW_LINE, value);
-    if let Some(first) = lines.next() {
-        buffer.extend_from_slice(first);
-    }
-    for line in lines {
-        buffer.extend_from_slice(DATA_LINE_BREAK);
-        buffer.extend_from_slice(line);
-    }
-}
-
-/// `serde_json`'s compact formatter, writing `\n` as the start of a new `data` line in the
-/// two pieces it writes verbatim.
+/// `serde_json`'s compact formatter, writing a line break as the start of a new `data` line
+/// in the two pieces it writes verbatim.
 ///
 /// Compact output escapes every control character inside a string and puts no whitespace
-/// between tokens, so what it writes never holds a raw `\n`, except for a `RawValue`
+/// between tokens, so what it writes never holds a raw `\n` or `\r`, except for a `RawValue`
 /// (feature `raw_value`) and a number kept as text (feature `arbitrary_precision`). Either
 /// feature can be enabled by any crate in the build, and neither checks text that a
-/// `Serialize` impl passes through its private token. A `\n` in them would end the `data`
-/// line early, so it starts a new one instead, as [`Message::data`] splits its value.
+/// `Serialize` impl passes through its private token. A line break in them would end the
+/// `data` line early, so it starts a new one instead, as [`Message::data`] splits its value.
 struct SseJsonFormatter;
 
 impl serde_json::ser::Formatter for SseJsonFormatter {
@@ -437,10 +443,12 @@ impl serde_json::ser::Formatter for SseJsonFormatter {
     }
 }
 
-/// Writes the lines of `value` as [`put_data_lines`] puts them, for [`SseJsonFormatter`].
+/// Writes the lines of `value`, each but the first after a `\ndata: `, for
+/// [`SseJsonFormatter`]: the `data: ` of the first line and the `\n` of the last are
+/// written by [`Message::json`].
 #[inline]
 fn write_data_lines<W: ?Sized + io::Write>(writer: &mut W, value: &[u8]) -> io::Result<()> {
-    let mut lines = memchr_split(NEW_LINE, value);
+    let mut lines = memchr_split_lines(value);
     if let Some(first) = lines.next() {
         writer.write_all(first)?;
     }
@@ -827,7 +835,7 @@ mod tests {
         use serde_json::ser::Formatter;
 
         // A `RawValue` with whitespace between its tokens, as `raw_value` writes it verbatim.
-        let fragment = "{\"a\":\n1,\n\n\"b\":[2]}\n";
+        let fragment = "{\"a\":\r\n1,\n\r\"b\":[2]}\r";
 
         let mut out = b"data: ".to_vec();
         SseJsonFormatter
@@ -843,8 +851,10 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        SseJsonFormatter.write_number_str(&mut out, "1\n2").unwrap();
-        assert_eq!(String::from_utf8_lossy(&out), "1\ndata: 2");
+        SseJsonFormatter
+            .write_number_str(&mut out, "1\n2\r3")
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out), "1\ndata: 2\ndata: 3");
 
         let mut out = Vec::new();
         SseJsonFormatter.write_number_str(&mut out, "12.5").unwrap();
@@ -862,6 +872,133 @@ mod tests {
             String::from_utf8_lossy(&bytes),
             "event: error\ndata: key must be a string\n\n"
         );
+    }
+
+    #[test]
+    fn it_splits_data_at_every_line_break() {
+        let bytes: Bytes = Message::new()
+            .data("a\r\nb\rc\n\rd\r")
+            .append("\r\n")
+            .into();
+
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "data: a\ndata: b\ndata: c\ndata: \ndata: d\ndata: \ndata: \ndata: \n\n"
+        );
+    }
+
+    #[test]
+    fn it_splits_comment_into_comment_lines() {
+        let bytes: Bytes = Message::new()
+            .comment("a\nb\r\nc")
+            .comment("")
+            .data("hi!")
+            .into();
+
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            ": a\n: b\n: c\n: \ndata: hi!\n\n"
+        );
+    }
+
+    #[test]
+    fn it_takes_event_and_id_up_to_the_first_line_break() {
+        let bytes: Bytes = Message::new()
+            .id("42\n")
+            .event("update\r\n")
+            .data("hi!")
+            .into();
+
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "id: 42\nevent: update\ndata: hi!\n\n"
+        );
+
+        let bytes: Bytes = Message::new().id("\r1").event("a\rb\nc").into();
+
+        assert_eq!(String::from_utf8_lossy(&bytes), "id: \nevent: a\n\n");
+    }
+
+    #[test]
+    fn it_splits_json_error_message_into_data_lines() {
+        struct Fails;
+
+        impl Serialize for Fails {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("bad\r\nevent: x"))
+            }
+        }
+
+        let bytes: Bytes = Message::new().json(Fails).into();
+
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "event: error\ndata: bad\ndata: event: x\n\n"
+        );
+    }
+
+    #[test]
+    fn it_keeps_every_value_in_a_field_of_its_own() {
+        let value = "a\rid: 1\nevent: x\r\nretry: 1\n\r: z";
+        let bytes: Bytes = Message::new()
+            .id(value)
+            .event(value)
+            .data(value)
+            .comment(value)
+            .append(value)
+            .into();
+
+        let lines = ["a", "id: 1", "event: x", "retry: 1", "", ": z"];
+        let mut expected = vec![("id", "a"), ("event", "a")];
+        expected.extend(lines.map(|line| ("data", line)));
+        expected.extend(lines.map(|line| (":", line)));
+        expected.extend(lines.map(|line| ("data", line)));
+
+        let fields = client_fields(&bytes);
+        assert_eq!(
+            fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        // The client joins the `data` lines with `\n`: the value, its line breaks as `\n`.
+        let data = fields
+            .iter()
+            .filter(|(name, _)| name == "data")
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let value = value.replace("\r\n", "\n").replace('\r', "\n");
+        assert_eq!(data, format!("{value}\n{value}"));
+    }
+
+    /// Reads one event as a client does (HTML Living Standard, "Interpreting an event
+    /// stream"): the `(name, value)` of each of its lines, in order, a comment as `":"`.
+    fn client_fields(bytes: &[u8]) -> Vec<(String, String)> {
+        let text = std::str::from_utf8(bytes)
+            .unwrap()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+
+        // The event ends with an empty line, and has none before it, which would end it early.
+        let lines = text
+            .strip_suffix("\n\n")
+            .expect("an event ends with an empty line");
+        assert!(!lines.contains("\n\n"), "an empty line inside the event");
+
+        lines
+            .split('\n')
+            .map(|line| {
+                let (name, value) = match line.strip_prefix(':') {
+                    Some(comment) => (":", comment),
+                    None => line.split_once(':').unwrap_or((line, "")),
+                };
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                (name.to_owned(), value.to_owned())
+            })
+            .collect()
     }
 
     #[derive(Serialize)]
