@@ -14,9 +14,12 @@ use crate::{
 };
 
 #[cfg(feature = "middleware")]
-use crate::{
-    HttpResult,
-    middleware::{HttpContext, Middlewares, NextFn},
+use {
+    crate::{
+        HttpResult,
+        middleware::{HttpContext, Middlewares, NextFn},
+    },
+    futures_util::future::Either,
 };
 
 /// The terminal stage of the request pipeline: whatever answers the request
@@ -202,12 +205,18 @@ impl Pipeline {
         &self.fallback_handler
     }
 
+    /// Runs the global middleware chain for `ctx`, and the terminal stage at its end
+    ///
+    /// Not an `async fn`, which would keep `ctx` twice in its future: the future returned is
+    /// the chain's own, or the terminal stage's when there is no chain.
     #[cfg(feature = "middleware")]
-    pub(crate) async fn execute(&self, ctx: HttpContext) -> HttpResult {
-        if let Some(next) = &self.start {
-            next(ctx).await
-        } else {
-            ctx.execute().await
+    pub(crate) fn execute(
+        &self,
+        ctx: HttpContext,
+    ) -> impl Future<Output = HttpResult> + Send + use<> {
+        match &self.start {
+            Some(next) => Either::Left(next(ctx)),
+            None => Either::Right(ctx.execute()),
         }
     }
 }
