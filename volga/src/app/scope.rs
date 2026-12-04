@@ -327,7 +327,7 @@ fn dispatch(
     #[cfg(not(feature = "middleware"))]
     let response = match terminal {
         Terminal::Route(route_pipeline) | Terminal::GroupFallback(route_pipeline) => {
-            Either::Left(route_pipeline.call(request))
+            route_pipeline.call(request)
         }
         // Its future borrows the fallback, which lives as long as the application
         Terminal::Fallback => Either::Left(pipeline.fallback_handler().call(request)),
