@@ -477,12 +477,14 @@ mod tests {
     }
 
     #[test]
-    fn it_measures_each_poll_on_its_own() {
+    fn it_warns_of_each_slow_poll_on_its_own() {
+        // A sleep lasts at least as long as asked, so each poll is over the threshold however
+        // loaded the machine is, and nothing here depends on how much longer it takes. One
+        // warning for the whole request would be one line, not two
         let logged = capture_warnings(|| {
-            // Two polls of 60 ms: 120 ms in all, but neither holds the worker for 200 ms
             let mut polls = 0;
             let future = std::future::poll_fn(move |cx| {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(30));
                 polls += 1;
                 if polls < 2 {
                     cx.waker().wake_by_ref();
@@ -492,12 +494,13 @@ mod tests {
                 }
             });
 
-            let mut future = std::pin::pin!(watched(future, Duration::from_millis(200), "/slow"));
+            let mut future = std::pin::pin!(watched(future, Duration::from_millis(20), "/slow"));
             assert!((&mut future).now_or_never().is_none());
             assert!(future.now_or_never().is_some());
         });
 
-        assert_eq!(logged, "");
+        assert_eq!(logged.matches("WARN").count(), 2, "{logged}");
+        assert_eq!(logged.matches("path=\"/slow\"").count(), 2, "{logged}");
     }
 
     fn watched<F>(future: F, threshold: Duration, uri: &'static str) -> SlowPollWarning<F> {

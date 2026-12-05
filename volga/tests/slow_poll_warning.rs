@@ -58,19 +58,21 @@ async fn it_warns_of_a_handler_that_holds_the_worker() {
 
     let server = TestServer::builder()
         .configure(|app| {
-            app.with_tracing(|tracing| tracing.with_slow_poll_warning(Duration::from_millis(100)))
+            // Far over what a poll that does not block takes, even on a loaded CI runner,
+            // and under the sleeps below, which last at least as long as asked
+            app.with_tracing(|tracing| tracing.with_slow_poll_warning(Duration::from_millis(250)))
         })
         .setup(|app| {
             // Blocks the worker that polls the request
             app.map_get("/inline/{id}", |id: u32| {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(400));
                 ok!(id)
             });
             // Blocks a thread of the blocking pool, while the worker awaits it
             app.map_get(
                 "/offloaded",
                 blocking(|| {
-                    std::thread::sleep(Duration::from_millis(300));
+                    std::thread::sleep(Duration::from_millis(400));
                     ok!()
                 }),
             );
