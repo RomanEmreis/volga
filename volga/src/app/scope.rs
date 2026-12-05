@@ -1,4 +1,8 @@
-use futures_util::{TryFutureExt, future::BoxFuture};
+use futures_util::{
+    TryFutureExt,
+    future::{BoxFuture, Either},
+};
+use std::future::ready;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
@@ -93,62 +97,80 @@ impl Scope {
         }
     }
 
-    pub(super) async fn handle_request(
+    /// Answers `request`
+    ///
+    /// Not an `async fn`, and nothing below it is one: an `async fn` keeps each of its
+    /// arguments twice in its future - the argument, and the local it is moved into - and a
+    /// borrow of a local keeps the local there across every `.await`, even after it is moved
+    /// out. The request is read here where the `async move` block captured it, and handed
+    /// whole to [`dispatch`], a plain function, so this future keeps it once, until its first
+    /// poll moves it on.
+    #[allow(clippy::manual_async_fn)]
+    pub(super) fn handle_request(
         request: Request<Incoming>,
         peer_addr: SocketAddr,
         env: Weak<AppEnv>,
         cancellation_token: CancellationToken,
         shutdown: Arc<ShutdownHandle>,
-    ) -> HttpResult {
-        let env = match env.upgrade() {
-            Some(shared) => shared,
-            None => {
-                #[cfg(feature = "tracing")]
-                tracing::error!("app instance could not be upgraded; aborting...");
+    ) -> impl Future<Output = HttpResult> + Send + 'static {
+        async move {
+            let env = match env.upgrade() {
+                Some(shared) => shared,
+                None => {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!("app instance could not be upgraded; aborting...");
 
-                return status!(500);
-            }
-        };
+                    return status!(500);
+                }
+            };
 
-        let method = request.method().clone();
+            let method = request.method().clone();
 
-        #[cfg(feature = "tracing")]
-        let span = env.tracing_config.as_ref().map(|_| {
-            let uri = request.uri();
-            trace_span!("request", %method, %uri)
-        });
-
-        #[cfg(feature = "tracing")]
-        let _guard = span.as_ref().map(|s| s.enter());
-
-        // Settled while the request is still at hand, so nothing of it has to be kept for later
-        #[cfg(feature = "tls")]
-        let hsts = env
-            .hsts
-            .as_ref()
-            .filter(|hsts| hsts.applies_to(request.uri(), request.headers()));
-
-        let response = handle_impl(request, peer_addr, &env, cancellation_token, shutdown).await;
-
-        finalize_response(
-            method,
-            response,
-            &env,
             #[cfg(feature = "tracing")]
-            span.as_ref().and_then(|s| s.id()),
+            let span = env.tracing_config.as_ref().map(|_| {
+                let uri = request.uri();
+                trace_span!("request", %method, %uri)
+            });
+
+            #[cfg(feature = "tracing")]
+            let _guard = span.as_ref().map(|s| s.enter());
+
+            // Settled while the request is still at hand, so nothing of it has to be kept for
+            // later
             #[cfg(feature = "tls")]
-            hsts,
-        )
+            let hsts = env
+                .hsts
+                .as_ref()
+                .filter(|hsts| hsts.applies_to(request.uri(), request.headers()));
+
+            let response = dispatch(request, peer_addr, &env, cancellation_token, shutdown).await;
+
+            finalize_response(
+                method,
+                response,
+                &env,
+                #[cfg(feature = "tracing")]
+                span.as_ref().and_then(|s| s.id()),
+                #[cfg(feature = "tls")]
+                hsts,
+            )
+        }
     }
 }
 
-async fn handle_impl(
+/// Settles everything about `request` that does not wait - the header limits, the request
+/// scope, the route and the arguments of the error handler - and returns the future that
+/// answers it, through the error handler if it fails
+///
+/// A plain function, so that nothing it reads or moves is kept in the future of the request:
+/// what it returns holds the request once, inside the future of the pipeline.
+fn dispatch(
     request: Request<Incoming>,
     peer_addr: SocketAddr,
     env: &AppEnv,
     cancellation_token: CancellationToken,
     shutdown: Arc<ShutdownHandle>,
-) -> HttpResult {
+) -> impl Future<Output = HttpResult> + Send {
     {
         let headers = request.headers();
 
@@ -159,7 +181,7 @@ async fn handle_impl(
             #[cfg(feature = "tracing")]
             tracing::warn!("Request rejected due to headers exceeding configured limits");
 
-            return status!(431, text: REQUEST_HEADERS_TOO_LARGE_MESSAGE);
+            return Either::Left(ready(status!(431, text: REQUEST_HEADERS_TOO_LARGE_MESSAGE)));
         }
 
         #[cfg(feature = "http2")]
@@ -169,7 +191,7 @@ async fn handle_impl(
             #[cfg(feature = "tracing")]
             tracing::warn!("Request rejected due to headers exceeding configured limits");
 
-            return status!(431, text: REQUEST_HEADERS_TOO_LARGE_MESSAGE);
+            return Either::Left(ready(status!(431, text: REQUEST_HEADERS_TOO_LARGE_MESSAGE)));
         }
     }
 
@@ -254,11 +276,7 @@ async fn handle_impl(
                 body_limit,
             )
         }
-        FindResult::RouteNotFound => (
-            Terminal::Fallback(pipeline.fallback_handler().clone()),
-            PathArgs::new(),
-            None,
-        ),
+        FindResult::RouteNotFound => (Terminal::Fallback, PathArgs::new(), None),
         FindResult::MethodNotFound(allowed) => {
             (Terminal::MethodNotAllowed(allowed), PathArgs::new(), None)
         }
@@ -305,25 +323,23 @@ async fn handle_impl(
     let error_args = extract_error_args(error_handler, &RequestHead::from_request(&request));
 
     #[cfg(feature = "middleware")]
-    let response = pipeline
-        .execute(HttpContext::new(request, Some(terminal), cors))
-        .await;
+    let response = pipeline.execute(HttpContext::new(request, Some(terminal), cors));
     #[cfg(not(feature = "middleware"))]
     let response = match terminal {
         Terminal::Route(route_pipeline) | Terminal::GroupFallback(route_pipeline) => {
-            route_pipeline.call(request).await
+            route_pipeline.call(request)
         }
-        Terminal::Fallback(fallback) => fallback.call(request).await,
-        Terminal::MethodNotAllowed(allowed) => {
-            Err(crate::app::pipeline::method_not_allowed(Some(&allowed)))
-        }
-        Terminal::MalformedPath => Err(Error::from(crate::http::endpoints::route::MalformedPath)),
+        // Its future borrows the fallback, which lives as long as the application
+        Terminal::Fallback => Either::Left(pipeline.fallback_handler().call(request)),
+        Terminal::MethodNotAllowed(allowed) => Either::Right(ready(Err(
+            crate::app::pipeline::method_not_allowed(Some(&allowed)),
+        ))),
+        Terminal::MalformedPath => Either::Right(ready(Err(Error::from(
+            crate::http::endpoints::route::MalformedPath,
+        )))),
     };
 
-    match response {
-        Ok(response) => Ok(response),
-        Err(err) => error_args.call(err).await,
-    }
+    Either::Right(response.or_else(move |err| error_args.call(err)))
 }
 
 #[inline]

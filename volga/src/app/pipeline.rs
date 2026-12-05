@@ -14,9 +14,12 @@ use crate::{
 };
 
 #[cfg(feature = "middleware")]
-use crate::{
-    HttpResult,
-    middleware::{HttpContext, Middlewares, NextFn},
+use {
+    crate::{
+        HttpResult,
+        middleware::{HttpContext, Middlewares, NextFn},
+    },
+    futures_util::future::Either,
 };
 
 /// The terminal stage of the request pipeline: whatever answers the request
@@ -31,7 +34,13 @@ pub(crate) enum Terminal {
     Route(RoutePipeline),
 
     /// No route matched the path: the application fallback answers.
+    #[cfg(feature = "middleware")]
     Fallback(PipelineFallbackHandler),
+
+    /// No route matched the path: the application fallback answers. It is called where it
+    /// is kept, in the pipeline, rather than cloned for the request
+    #[cfg(not(feature = "middleware"))]
+    Fallback,
 
     /// No route matched the path, and the route group claiming its prefix answers with its
     /// own fallback, through the group's middleware. It runs through a pipeline the way a
@@ -202,12 +211,18 @@ impl Pipeline {
         &self.fallback_handler
     }
 
+    /// Runs the global middleware chain for `ctx`, and the terminal stage at its end
+    ///
+    /// Not an `async fn`, which would keep `ctx` twice in its future: the future returned is
+    /// the chain's own, or the terminal stage's when there is no chain.
     #[cfg(feature = "middleware")]
-    pub(crate) async fn execute(&self, ctx: HttpContext) -> HttpResult {
-        if let Some(next) = &self.start {
-            next(ctx).await
-        } else {
-            ctx.execute().await
+    pub(crate) fn execute(
+        &self,
+        ctx: HttpContext,
+    ) -> impl Future<Output = HttpResult> + Send + use<> {
+        match &self.start {
+            Some(next) => Either::Left(next(ctx)),
+            None => Either::Right(ctx.execute()),
         }
     }
 }

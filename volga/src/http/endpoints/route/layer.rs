@@ -4,14 +4,17 @@ use crate::HttpResult;
 use crate::app::pipeline::method_not_allowed;
 use crate::http::endpoints::handlers::RouteHandler;
 
+use futures_util::future::BoxFuture;
+
 #[cfg(feature = "middleware")]
-use {
-    crate::middleware::{HttpContext, MiddlewareFn, Middlewares, NextFn},
-    futures_util::future::BoxFuture,
-};
+use crate::middleware::{HttpContext, MiddlewareFn, Middlewares, NextFn};
 
 #[cfg(not(feature = "middleware"))]
-use crate::http::request::HttpRequest;
+use {
+    crate::http::request::HttpRequest,
+    futures_util::future::Either,
+    std::future::{Ready, ready},
+};
 
 /// A layer of middleware or a route handler
 #[derive(Clone)]
@@ -172,11 +175,18 @@ impl RoutePipeline {
     }
 
     /// Calls the request handler
+    ///
+    /// Not an `async fn`, which would keep `req` in its future after handing it to the
+    /// handler: the handler's future owns the handler, and is returned as it is. A pipeline
+    /// with no handler answers `405` with a ready future, which allocates nothing.
     #[cfg(not(feature = "middleware"))]
-    pub(crate) async fn call(self, req: HttpRequest) -> HttpResult {
+    pub(crate) fn call(
+        self,
+        req: HttpRequest,
+    ) -> Either<BoxFuture<'static, HttpResult>, Ready<HttpResult>> {
         match self {
-            Self::Handler(Some(handler)) => handler.call(req).await,
-            _ => Err(method_not_allowed(None)),
+            Self::Handler(Some(handler)) => Either::Left(handler.call(req)),
+            _ => Either::Right(ready(Err(method_not_allowed(None)))),
         }
     }
 
@@ -210,7 +220,7 @@ mod tests {
     struct NoopHandler;
 
     impl Handler for NoopHandler {
-        fn call(&self, _req: HttpRequest) -> BoxFuture<'_, HttpResult> {
+        fn call(self: Arc<Self>, _req: HttpRequest) -> BoxFuture<'static, HttpResult> {
             Box::pin(async { status!(204) })
         }
     }
