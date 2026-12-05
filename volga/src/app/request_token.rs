@@ -1,11 +1,18 @@
 //! The cancellation token of a request
 //!
-//! A request's [`CancellationToken`](crate::CancellationToken) is cancelled when its response is
-//! no longer wanted: the future answering it or the body of its response is dropped before it
-//! finishes, or its connection fails or is closed by the shutdown timeout. A token for each
-//! connection alone could not say the first: an HTTP/2 client resetting one stream, or closing
-//! its connection cleanly, ends the connection without an error, and a connection's token
-//! cancelled for one stream would cancel every other request on it.
+//! A request's [`CancellationToken`](crate::CancellationToken) is cancelled when the client gives
+//! up on the request before it is answered - the future answering it is dropped - or when its
+//! connection fails or is closed by the shutdown timeout. A token for each connection alone could
+//! not say the first: an HTTP/2 client resetting one stream, or closing its connection cleanly,
+//! ends the connection without an error, and a connection's token cancelled for one stream would
+//! cancel every other request on it.
+//!
+//! Once the request is answered, its token is left to its connection. A response body that is
+//! abandoned while it streams is dropped, and whatever feeds it learns that through it - a stream
+//! built in the response stops with it, and a task sending to it through a channel sees the
+//! channel closed. Telling a body that was sent in full from one that was abandoned is left to
+//! the connection, which is the only one that knows: a body of a declared length is dropped
+//! without being read to its end once that much is sent.
 //!
 //! A request's token is created when it is first extracted, as a child of its connection's, so a
 //! request that never asks for it creates nothing. What makes it free is where it is kept: the
@@ -16,20 +23,14 @@
 //! answered or dropped. A request that took no token pays two loads of an atomic counter when it
 //! ends, and nothing else.
 
-use std::{
-    pin::Pin,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Poll},
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicUsize, Ordering},
 };
 
-use bytes::Bytes;
-use hyper::body::{Body, Frame, SizeHint};
 use tokio_util::sync::CancellationToken;
 
-use crate::{HttpBody, HttpResult, ShutdownHandle, error::Error};
+use crate::{HttpResult, ShutdownHandle};
 
 /// What the requests of one connection share
 #[derive(Debug)]
@@ -133,7 +134,7 @@ impl RequestTokens {
 }
 
 /// Held by the future of request `id` until it is answered: cancels the request's token if the
-/// future is dropped first, and hands the token on to the body of the response if it is not
+/// future is dropped first
 #[derive(Debug)]
 pub(crate) struct RequestGuard {
     connection: Arc<ConnectionState>,
@@ -153,28 +154,16 @@ impl RequestGuard {
         (Arc::clone(&self.connection), self.id)
     }
 
-    /// The request is answered with `response`. If it extracted a token, the token is
-    /// cancelled if the body of the response is dropped before it ends; an error, which the
-    /// connection answers by closing the stream or itself, cancels it at once.
-    ///
-    /// The token is taken here, so the guard dropped at the end finds none.
+    /// The request is answered with `response`. If it extracted a token, the token is taken
+    /// back and left to its handles, a child of its connection's. An error, which the
+    /// connection answers by closing the stream or itself, is no answer: the guard dropped
+    /// here cancels the token.
     #[inline]
     pub(crate) fn complete(self, response: HttpResult) -> HttpResult {
-        let Some(token) = self.connection.take(self.id) else {
-            return response;
-        };
-
-        match response {
-            Ok(mut response) => {
-                let body = std::mem::replace(response.body_mut(), HttpBody::empty());
-                *response.body_mut() = HttpBody::boxed(CancelOnDropBody::new(body, token));
-                Ok(response)
-            }
-            Err(err) => {
-                token.cancel();
-                Err(err)
-            }
+        if response.is_ok() {
+            drop(self.connection.take(self.id));
         }
+        response
     }
 }
 
@@ -187,66 +176,10 @@ impl Drop for RequestGuard {
     }
 }
 
-/// The body of a response whose request extracted its token: cancels the token if it is
-/// dropped before it ends
-struct CancelOnDropBody {
-    inner: HttpBody,
-    token: CancellationToken,
-    ended: bool,
-}
-
-impl CancelOnDropBody {
-    #[inline]
-    fn new(inner: HttpBody, token: CancellationToken) -> Self {
-        Self {
-            inner,
-            token,
-            ended: false,
-        }
-    }
-}
-
-impl Body for CancelOnDropBody {
-    type Data = Bytes;
-    type Error = Error;
-
-    #[inline]
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let frame = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(None) = frame {
-            self.ended = true;
-        }
-        frame
-    }
-
-    #[inline]
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl Drop for CancelOnDropBody {
-    #[inline]
-    fn drop(&mut self) {
-        // A body that says it has ended may be dropped without being polled to `None`
-        if !self.ended && !self.inner.is_end_stream() {
-            self.token.cancel();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::BodyExt;
+    use crate::{HttpBody, HttpResponse, error::Error};
 
     fn connection() -> Arc<ConnectionState> {
         Arc::new(ConnectionState::new(
@@ -256,7 +189,7 @@ mod tests {
     }
 
     fn response(body: HttpBody) -> HttpResult {
-        Ok(crate::HttpResponse::from_inner(hyper::Response::new(body)))
+        Ok(HttpResponse::from_inner(hyper::Response::new(body)))
     }
 
     #[test]
@@ -293,41 +226,19 @@ mod tests {
         assert!(!other.is_cancelled());
     }
 
-    #[tokio::test]
-    async fn it_leaves_the_token_of_a_body_read_to_its_end() {
+    #[test]
+    fn it_leaves_the_token_of_an_answered_request_to_its_connection() {
         let connection = connection();
         let guard = RequestGuard::new(Arc::clone(&connection), 1);
         let token = connection.request_token(1);
 
         let response = guard.complete(response(HttpBody::full("a body"))).unwrap();
-        assert!(!token.is_cancelled());
-
-        let body = response.into_parts().1.collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"a body");
-        assert!(!token.is_cancelled());
-    }
-
-    #[test]
-    fn it_leaves_the_token_of_a_body_that_has_ended() {
-        let connection = connection();
-        let guard = RequestGuard::new(Arc::clone(&connection), 1);
-        let token = connection.request_token(1);
-
-        drop(guard.complete(response(HttpBody::empty())));
-
-        assert!(!token.is_cancelled());
-    }
-
-    #[test]
-    fn it_cancels_the_token_of_a_body_dropped_before_its_end() {
-        let connection = connection();
-        let guard = RequestGuard::new(Arc::clone(&connection), 1);
-        let token = connection.request_token(1);
-
-        let response = guard.complete(response(HttpBody::full("a body"))).unwrap();
-        assert_eq!(response.body().size_hint().exact(), Some(6));
         drop(response);
 
+        assert!(!token.is_cancelled());
+        assert!(connection.take(1).is_none());
+
+        connection.token().cancel();
         assert!(token.is_cancelled());
     }
 
@@ -343,10 +254,10 @@ mod tests {
     }
 
     #[test]
-    fn it_leaves_a_response_alone_when_no_token_was_taken() {
+    fn it_leaves_a_response_alone() {
         let guard = RequestGuard::new(connection(), 1);
         let response = guard.complete(response(HttpBody::full("a body"))).unwrap();
-        assert_eq!(response.body().size_hint().exact(), Some(6));
+        assert_eq!(response.size_hint().exact(), Some(6));
     }
 
     #[test]

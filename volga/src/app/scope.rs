@@ -122,8 +122,7 @@ impl Scope {
     /// whole to [`dispatch`], a plain function, so this future keeps it once, until its first
     /// poll moves it on.
     ///
-    /// `guard` cancels the request's token if this future is dropped before it is answered,
-    /// and hands it on to the body of the response if it is not.
+    /// `guard` cancels the request's token if this future is dropped before it is answered.
     #[allow(clippy::manual_async_fn)]
     pub(super) fn handle_request(
         request: Request<Incoming>,

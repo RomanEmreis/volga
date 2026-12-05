@@ -11,17 +11,17 @@ pub type CancellationToken = TokenGuard;
 
 /// Wraps the [`tokio_util::sync::CancellationToken`]
 ///
-/// The request's token is cancelled when its response is no longer wanted:
+/// The request's token is cancelled when:
 ///
-/// - the client gives up on the request - it closes the connection, or over HTTP/2 resets the
-///   request's stream - before the response is sent, which drops the handler's future;
-/// - the body of the response is dropped before it ends, such as an SSE stream whose client
-///   has gone;
+/// - the client gives up on the request before it is answered - it closes the connection, or
+///   over HTTP/2 resets the request's stream - which drops the handler's future;
 /// - the connection fails, or the shutdown timeout closes it.
 ///
-/// A response sent in full leaves it alone, so work a handler hands off with it, such as a
-/// spawned task, keeps running afterwards until the connection fails or closes on a
-/// shutdown timeout. A shutdown that has just started does not cancel it either: the
+/// Once the request is answered, the token is left to its connection, so work a handler hands
+/// off with it, such as a spawned task, keeps running until the connection fails or closes on
+/// a shutdown timeout. A streamed response body whose client has gone is dropped, and what
+/// feeds it learns that through it: a stream built in the response stops with it, and a task
+/// sending to it through a channel sees the channel closed (`Sender::closed`). A shutdown that has just started does not cancel it either: the
 /// requests in flight are still answered. See [`ShutdownHandle`](crate::ShutdownHandle) for
 /// that signal.
 ///

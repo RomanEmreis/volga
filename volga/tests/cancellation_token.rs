@@ -1,16 +1,16 @@
 #![allow(missing_docs)]
 #![cfg(feature = "test")]
 
-//! A request's `CancellationToken` is cancelled when its response is no longer wanted: the
-//! future answering it, or the body of its response, is dropped before it finishes. Over
-//! HTTP/2 that is the only sign of a client going away: a client resetting one stream, or
-//! closing its connection cleanly, ends no connection with an error. A response that is sent
-//! in full leaves the token alone, so work a handler hands off with it keeps running.
+//! A request's `CancellationToken` is cancelled when the client gives up on the request before
+//! it is answered, which drops the future answering it. Over HTTP/2 that is the only sign of a
+//! client going away: a client resetting one stream, or closing its connection cleanly, ends no
+//! connection with an error. An answered request leaves the token to its connection, so work a
+//! handler hands off with it keeps running.
 
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use volga::{CancellationToken, error::Error, ok, sse, test::TestServer};
+use volga::{CancellationToken, error::Error, ok, stream, test::TestServer};
 
 /// How long a token has to be cancelled, or a handler to start
 const WAIT: Duration = Duration::from_secs(5);
@@ -40,9 +40,9 @@ impl Protocol {
     }
 }
 
-/// A server whose `/pending` handler sends its token and never answers, whose `/stream`
-/// handler sends its token and answers with a body that sends one event and never ends, and
-/// whose `/done` handler sends its token and answers at once
+/// A server whose `/pending` handler sends its token and never answers, whose `/sized` handler
+/// sends its token and answers with a stream under a `Content-Length`, and whose `/done`
+/// handler sends its token and answers at once
 async fn server() -> (TestServer, mpsc::UnboundedReceiver<CancellationToken>) {
     let (tx, rx) = mpsc::unbounded_channel::<CancellationToken>();
 
@@ -59,14 +59,15 @@ async fn server() -> (TestServer, mpsc::UnboundedReceiver<CancellationToken>) {
                 }
             });
 
-            let streaming = tx.clone();
-            app.map_get("/stream", move |token: CancellationToken| {
-                let tx = streaming.clone();
+            let sized = tx.clone();
+            app.map_get("/sized", move |token: CancellationToken| {
+                let tx = sized.clone();
                 async move {
                     tx.send(token).ok();
-                    let events = stream::once(async { Ok::<_, Error>("data: first\n\n") })
-                        .chain(stream::pending());
-                    sse!(events)
+                    // A stream knows no length of its own, so the header alone says when the
+                    // body is complete: HTTP/1 stops there without polling it to its end
+                    let body = stream::once(async { Ok::<_, Error>("hello") });
+                    stream!(body; [("content-length", "5")])
                 }
             });
 
@@ -114,24 +115,6 @@ async fn assert_abandoned_request_cancels(protocol: Protocol) {
     server.shutdown().await;
 }
 
-/// The client reads the head of a response and drops it before its body ends
-async fn assert_abandoned_body_cancels(protocol: Protocol) {
-    let (server, mut rx) = server().await;
-    let client = protocol.client(&server);
-
-    let mut response = client.get(server.url("/stream")).send().await.unwrap();
-    let token = next_token(&mut rx).await;
-    let first = response.chunk().await.unwrap().unwrap();
-    assert_eq!(&first[..], b"data: first\n\n");
-    assert!(!token.is_cancelled());
-
-    drop(response);
-    assert_cancelled(&token, &format!("an abandoned body over {protocol:?}")).await;
-
-    drop(client);
-    server.shutdown().await;
-}
-
 /// A response sent in full leaves the token alone while the connection stays open
 async fn assert_answered_request_keeps_the_token(protocol: Protocol) {
     let (server, mut rx) = server().await;
@@ -160,16 +143,47 @@ async fn assert_answered_request_keeps_the_token(protocol: Protocol) {
     server.shutdown().await;
 }
 
-#[cfg(feature = "http1")]
-#[tokio::test]
-async fn it_cancels_the_token_of_an_abandoned_request_over_http1() {
-    assert_abandoned_request_cancels(Protocol::Http1).await;
+/// A stream sent in full, as long as its `Content-Length` says, leaves the token alone, though
+/// the connection drops it without polling it to its end
+async fn assert_sized_stream_keeps_the_token(protocol: Protocol) {
+    let (server, mut rx) = server().await;
+    let client = protocol.client(&server);
+
+    let response = client.get(server.url("/sized")).send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), "hello");
+    let token = next_token(&mut rx).await;
+
+    // The next request reuses the connection, so the first one's is still open
+    let response = client.get(server.url("/done")).send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), "done");
+    next_token(&mut rx).await;
+
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !token.is_cancelled(),
+        "a stream sent in full cancelled its token over {protocol:?}"
+    );
+
+    drop(client);
+    server.shutdown().await;
 }
 
 #[cfg(feature = "http1")]
 #[tokio::test]
-async fn it_cancels_the_token_of_an_abandoned_body_over_http1() {
-    assert_abandoned_body_cancels(Protocol::Http1).await;
+async fn it_keeps_the_token_of_a_sized_stream_over_http1() {
+    assert_sized_stream_keeps_the_token(Protocol::Http1).await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn it_keeps_the_token_of_a_sized_stream_over_http2() {
+    assert_sized_stream_keeps_the_token(Protocol::Http2).await;
+}
+
+#[cfg(feature = "http1")]
+#[tokio::test]
+async fn it_cancels_the_token_of_an_abandoned_request_over_http1() {
+    assert_abandoned_request_cancels(Protocol::Http1).await;
 }
 
 #[cfg(feature = "http1")]
@@ -182,12 +196,6 @@ async fn it_keeps_the_token_of_an_answered_request_over_http1() {
 #[tokio::test]
 async fn it_cancels_the_token_of_a_reset_stream_over_http2() {
     assert_abandoned_request_cancels(Protocol::Http2).await;
-}
-
-#[cfg(feature = "http2")]
-#[tokio::test]
-async fn it_cancels_the_token_of_an_abandoned_body_over_http2() {
-    assert_abandoned_body_cancels(Protocol::Http2).await;
 }
 
 #[cfg(feature = "http2")]
