@@ -529,6 +529,24 @@ mod tests {
         assert!(app.tracing_config.is_some());
     }
 
+    #[test]
+    #[cfg(feature = "tracing")]
+    fn tracing_section_sets_slow_poll_warning() {
+        let file = write_toml("[tracing]\nslow_poll_warning_ms = 15\n");
+        let path = file.path().to_str().unwrap().to_owned();
+        let app = App::new().with_config(|cfg| cfg.with_file(&path));
+        assert_eq!(
+            app.tracing_config.unwrap().slow_poll_warning,
+            Some(std::time::Duration::from_millis(15))
+        );
+
+        // 0 for none
+        let file = write_toml("[tracing]\nslow_poll_warning_ms = 0\n");
+        let path = file.path().to_str().unwrap().to_owned();
+        let app = App::new().with_config(|cfg| cfg.with_file(&path));
+        assert_eq!(app.tracing_config.unwrap().slow_poll_warning, None);
+    }
+
     #[cfg(feature = "tracing")]
     #[test]
     #[should_panic(expected = "config:")]
