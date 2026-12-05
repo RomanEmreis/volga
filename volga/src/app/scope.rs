@@ -32,7 +32,7 @@ use crate::{headers::STRICT_TRANSPORT_SECURITY, tls::HstsHeader};
 
 #[cfg(feature = "tracing")]
 use {
-    crate::tracing::TracingConfig,
+    crate::tracing::{SlowPollWatch, TracedRequest, TracingConfig},
     tracing::{Id, trace_span},
 };
 
@@ -126,15 +126,6 @@ impl Scope {
 
             let method = request.method().clone();
 
-            #[cfg(feature = "tracing")]
-            let span = env.tracing_config.as_ref().map(|_| {
-                let uri = request.uri();
-                trace_span!("request", %method, %uri)
-            });
-
-            #[cfg(feature = "tracing")]
-            let _guard = span.as_ref().map(|s| s.enter());
-
             // Settled while the request is still at hand, so nothing of it has to be kept for
             // later
             #[cfg(feature = "tls")]
@@ -143,6 +134,29 @@ impl Scope {
                 .as_ref()
                 .filter(|hsts| hsts.applies_to(request.uri(), request.headers()));
 
+            // Without a tracing config the request is awaited as it is; with one, inside its
+            // span and timed for a slow poll threshold. Each is awaited in an arm of its own,
+            // so the choice is made once per request rather than on every poll
+            #[cfg(feature = "tracing")]
+            let (response, span_id) = match env.tracing_config.as_ref() {
+                None => {
+                    let response = dispatch(request, peer_addr, &env, cancellation_token, shutdown);
+                    (response.await, None)
+                }
+                Some(config) => {
+                    let (response, span_id) = dispatch_traced(
+                        config,
+                        request,
+                        &method,
+                        peer_addr,
+                        &env,
+                        cancellation_token,
+                        shutdown,
+                    );
+                    (response.await, span_id)
+                }
+            };
+            #[cfg(not(feature = "tracing"))]
             let response = dispatch(request, peer_addr, &env, cancellation_token, shutdown).await;
 
             finalize_response(
@@ -150,7 +164,7 @@ impl Scope {
                 response,
                 &env,
                 #[cfg(feature = "tracing")]
-                span.as_ref().and_then(|s| s.id()),
+                span_id,
                 #[cfg(feature = "tls")]
                 hsts,
             )
@@ -340,6 +354,38 @@ fn dispatch(
     };
 
     Either::Right(response.or_else(move |err| error_args.call(err)))
+}
+
+/// Dispatches `request` as [`dispatch`] does, inside the request's span: the span is entered
+/// for what `dispatch` settles at once, and by the future returned each time it is polled,
+/// which is timed for the slow poll warning of `config` too
+///
+/// A plain function, so neither the span nor the request is kept in the future of the
+/// request beside the future returned: the id of the span comes back on its own, for a header.
+#[cfg(feature = "tracing")]
+fn dispatch_traced<'a>(
+    config: &TracingConfig,
+    request: Request<Incoming>,
+    method: &Method,
+    peer_addr: SocketAddr,
+    env: &'a AppEnv,
+    cancellation_token: CancellationToken,
+    shutdown: Arc<ShutdownHandle>,
+) -> (
+    TracedRequest<impl Future<Output = HttpResult> + Send + use<'a>>,
+    Option<Id>,
+) {
+    let uri = request.uri();
+    let span = trace_span!("request", %method, %uri);
+    let span_id = span.id();
+    let watch = SlowPollWatch::new(config, method, uri);
+
+    let response = if span.is_disabled() {
+        dispatch(request, peer_addr, env, cancellation_token, shutdown)
+    } else {
+        span.in_scope(|| dispatch(request, peer_addr, env, cancellation_token, shutdown))
+    };
+    (TracedRequest::new(response, span, watch), span_id)
 }
 
 #[inline]
