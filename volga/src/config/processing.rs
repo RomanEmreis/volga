@@ -529,8 +529,8 @@ mod tests {
         assert!(app.tracing_config.is_some());
     }
 
-    #[cfg(feature = "tracing")]
     #[test]
+    #[cfg(feature = "tracing")]
     fn tracing_section_sets_slow_poll_warning() {
         let file = write_toml("[tracing]\nslow_poll_warning_ms = 15\n");
         let path = file.path().to_str().unwrap().to_owned();

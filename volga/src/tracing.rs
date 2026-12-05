@@ -63,6 +63,7 @@ fn deser_header_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HeaderNam
 fn deser_millis<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     use serde::Deserialize;
     let millis = u64::deserialize(d)?;
+
     Ok((millis != 0).then(|| Duration::from_millis(millis)))
 }
 
