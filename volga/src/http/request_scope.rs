@@ -3,10 +3,9 @@
 //! [`HttpRequestScope`] is a field of [`HttpRequest`](crate::HttpRequest), set when the request
 //! is routed, and lent to the extractors through [`RequestHead`](crate::http::RequestHead).
 
-use tokio_util::sync::CancellationToken;
-
 use crate::{
-    ClientIp, ShutdownHandle,
+    ClientIp,
+    app::request_token::ConnectionState,
     http::{endpoints::route::PathArgs, request::request_body_limit::RequestBodyLimit},
 };
 
@@ -47,15 +46,16 @@ pub(crate) struct HttpRequestScope {
     /// The client's IP address.
     pub(crate) client_ip: ClientIp,
 
-    /// Cooperative cancellation token for this request.
-    pub(crate) cancellation_token: CancellationToken,
-
-    /// The running server's shutdown handle, fired as soon as its shutdown starts.
+    /// What the requests of this connection share: its token, from which the request's
+    /// [`CancellationToken`](crate::CancellationToken) is made when it is extracted, and the
+    /// running server's shutdown handle, fired as soon as its shutdown starts.
     ///
     /// Shared by the requests of one connection rather than cloned for each: cloning a
-    /// [`ShutdownHandle`] locks a mutex every clone of the server's handle shares. See
-    /// [`Scope`](crate::app::scope::Scope).
-    pub(crate) shutdown: Arc<ShutdownHandle>,
+    /// token locks its mutex. See [`Scope`](crate::app::scope::Scope).
+    pub(crate) connection: Arc<ConnectionState>,
+
+    /// The number of this request on its connection, which keys its token there.
+    pub(crate) request_id: u64,
 
     /// Request body size limit.
     pub(crate) body_limit: RequestBodyLimit,
@@ -115,8 +115,11 @@ impl Default for HttpRequestScope {
         use std::net::SocketAddr;
         Self {
             client_ip: ClientIp(SocketAddr::from(([0, 0, 0, 0], 0))),
-            cancellation_token: CancellationToken::new(),
-            shutdown: Arc::new(ShutdownHandle::new()),
+            connection: Arc::new(ConnectionState::new(
+                tokio_util::sync::CancellationToken::new(),
+                crate::ShutdownHandle::new(),
+            )),
+            request_id: 0,
             body_limit: RequestBodyLimit::Disabled,
             params: PathArgs::new(),
             #[cfg(feature = "ws")]
@@ -151,22 +154,10 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
 
-    /// A scope carrying values a test can recognise in the five fields every build has,
-    /// and the defaults in the ones a build may not have.
-    ///
-    /// Whether the `..default()` tail fills anything depends on the enabled features: with
-    /// all of them it fills the seven that are gated, and with none of them the five listed
-    /// here are the whole struct and the tail is a no-op - which is what the lint reports,
-    /// truthfully, for that one build. Spelling those five out is the point of the helper,
-    /// and the alternatives - listing every gated field behind its own `cfg`, or assigning
-    /// onto a default - trade this lint for a copy of the `Default` impl or for
-    /// `field_reassign_with_default`.
-    #[allow(clippy::needless_update)]
+    /// A scope carrying values a test can recognise, and the defaults in the other fields
     fn make_scope() -> HttpRequestScope {
         HttpRequestScope {
             client_ip: ClientIp(SocketAddr::from(([127, 0, 0, 1], 4321))),
-            cancellation_token: CancellationToken::new(),
-            shutdown: Arc::new(ShutdownHandle::new()),
             body_limit: RequestBodyLimit::Enabled(1024),
             params: PathArgs::new(),
             ..HttpRequestScope::default()
@@ -186,10 +177,18 @@ mod tests {
     }
 
     #[test]
-    fn it_stores_cancellation_token() {
+    fn it_makes_one_token_per_request_from_the_connection() {
         let scope = make_scope();
-        scope.cancellation_token.cancel();
-        assert!(scope.cancellation_token.is_cancelled());
+        let token = scope.connection.request_token(scope.request_id);
+        let again = scope.connection.request_token(scope.request_id);
+        let other = scope.connection.request_token(scope.request_id + 1);
+
+        token.cancel();
+        assert!(again.is_cancelled());
+        assert!(!other.is_cancelled());
+
+        scope.connection.token().cancel();
+        assert!(other.is_cancelled());
     }
 
     #[test]

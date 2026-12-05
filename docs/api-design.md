@@ -376,6 +376,27 @@ and `cargo test` report it while `cargo check` and rust-analyzer do not. For the
 tests build their cases themselves instead of using `trybuild`, which checks by default, and
 assert only the message: what rustc prints around it depends on whether `rust-src` is installed.
 
+### Dependencies come from the signature
+
+A registration learns what it needs from the signature it is given. A handler's or a
+middleware's extractors declare what they resolve from the container, and so do a factory's
+arguments: `app.add_scoped_factory(|db: Dc<Db>| Ok(Repo { db }))` declares `Db`, and `App::run`
+checks it at startup with nothing kept in step by hand.
+
+A hand-written declaration - `Inject::dependencies`, `FromRequestHead::dependencies` - is the
+fallback for what a signature cannot show, such as a service resolved inside `inject` or read
+through `RequestHead::extract`. Nothing compares it with what the body resolves, so leaving it
+out silently drops the type from the check. The documentation therefore presents the signature
+first and the declaration second: a factory taking `Dc<T>` arguments, then `_default`, then a
+hand-written `Inject`. A `Container` taken as an argument declares nothing, so a factory that
+resolves through it is outside the check as well.
+
+A factory with arguments returns `Result<T, Error>`, and one without them returns `T`. A single
+return type for both was tried, through a return-type trait with a marker parameter, and it made
+every `|..| Ok(..)` factory ambiguous (`E0282` / `E0283`), since the registered type is inferred
+from the closure. `GenericFactory` carries a `#[diagnostic::on_unimplemented]` that states the
+rule instead (#297).
+
 ## Type aliases over a wrapper
 
 An alias over a wrapper type is named after the wrapper followed by the name of the inner type,

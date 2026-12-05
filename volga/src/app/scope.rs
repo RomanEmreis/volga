@@ -2,6 +2,7 @@ use futures_util::{
     TryFutureExt,
     future::{BoxFuture, Either},
 };
+use std::cell::Cell;
 use std::future::ready;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
@@ -15,8 +16,12 @@ use hyper::{
 };
 
 use crate::{
-    ClientIp, HttpBody, HttpRequest, HttpResult, Limit, ShutdownHandle,
-    app::{AppEnv, pipeline::Terminal},
+    ClientIp, HttpBody, HttpRequest, HttpResult, Limit,
+    app::{
+        AppEnv,
+        pipeline::Terminal,
+        request_token::{ConnectionState, RequestGuard},
+    },
     error::{Error, handler::extract_error_args},
     headers::CACHE_CONTROL,
     http::{
@@ -42,20 +47,20 @@ use crate::{http::cors::CorsOverride, middleware::HttpContext};
 const REQUEST_HEADERS_TOO_LARGE_MESSAGE: &str = "Request headers too large.";
 
 /// Represents the execution scope of the current connection
-#[derive(Clone)]
+///
+/// Not `Clone`: the number of a request is unique only on its own `Scope`, and two copies
+/// sharing one [`ConnectionState`] would give two requests the same token.
 pub(crate) struct Scope {
     pub(crate) env: Weak<AppEnv>,
-    pub(crate) cancellation_token: CancellationToken,
-    /// The server's shutdown handle, cloned once for this connection and shared by its
-    /// requests.
-    ///
-    /// A [`ShutdownHandle`] is a [`CancellationToken`], and cloning or dropping one locks the
-    /// token's mutex - the same mutex for every clone of it, since they are one token. Cloned
-    /// from the server's handle per request, it put one mutex in front of every request on
-    /// every worker, twice. Behind a connection's own `Arc`, a request touches only a count
-    /// no other connection writes, and the token is cloned only for a handler that extracts
-    /// it.
-    shutdown: Arc<ShutdownHandle>,
+    /// What the requests of this connection share: its token, the server's shutdown handle
+    /// and the tokens of its requests. One `Arc` cloned for each request, which touches only
+    /// a count no other connection writes, where cloning the connection's token locks the
+    /// token's mutex.
+    connection: Arc<ConnectionState>,
+    /// The number the next request on this connection gets, which keys its token in
+    /// [`ConnectionState`]. hyper calls the service of a connection from the connection's own
+    /// task, so a `Cell` does.
+    next_request: Cell<u64>,
     peer_addr: SocketAddr,
 }
 
@@ -66,13 +71,15 @@ impl Service<Request<Incoming>> for Scope {
 
     #[inline]
     fn call(&self, request: Request<Incoming>) -> Self::Future {
+        let id = self.next_request.get();
+        self.next_request.set(id.wrapping_add(1));
+
         Box::pin(
             Self::handle_request(
                 request,
                 self.peer_addr,
                 self.env.clone(),
-                self.cancellation_token.clone(),
-                Arc::clone(&self.shutdown),
+                RequestGuard::new(Arc::clone(&self.connection), id),
             )
             .map_ok(Into::into),
         )
@@ -91,10 +98,19 @@ impl Scope {
     ) -> Self {
         Self {
             env: Arc::downgrade(env),
-            cancellation_token,
-            shutdown: Arc::new(env.shutdown.clone()),
+            connection: Arc::new(ConnectionState::new(
+                cancellation_token,
+                env.shutdown.clone(),
+            )),
+            next_request: Cell::new(0),
             peer_addr,
         }
+    }
+
+    /// The connection's own token, which the server cancels when the connection fails
+    #[inline]
+    pub(crate) fn connection_token(&self) -> CancellationToken {
+        self.connection.token().clone()
     }
 
     /// Answers `request`
@@ -105,13 +121,15 @@ impl Scope {
     /// out. The request is read here where the `async move` block captured it, and handed
     /// whole to [`dispatch`], a plain function, so this future keeps it once, until its first
     /// poll moves it on.
+    ///
+    /// `guard` cancels the request's token if this future is dropped before it is answered,
+    /// and hands it on to the body of the response if it is not.
     #[allow(clippy::manual_async_fn)]
     pub(super) fn handle_request(
         request: Request<Incoming>,
         peer_addr: SocketAddr,
         env: Weak<AppEnv>,
-        cancellation_token: CancellationToken,
-        shutdown: Arc<ShutdownHandle>,
+        guard: RequestGuard,
     ) -> impl Future<Output = HttpResult> + Send + 'static {
         async move {
             let env = match env.upgrade() {
@@ -140,26 +158,19 @@ impl Scope {
             #[cfg(feature = "tracing")]
             let (response, span_id) = match env.tracing_config.as_ref() {
                 None => {
-                    let response = dispatch(request, peer_addr, &env, cancellation_token, shutdown);
+                    let response = dispatch(request, peer_addr, &env, guard.scope());
                     (response.await, None)
                 }
                 Some(config) => {
-                    let (response, span_id) = dispatch_traced(
-                        config,
-                        request,
-                        &method,
-                        peer_addr,
-                        &env,
-                        cancellation_token,
-                        shutdown,
-                    );
+                    let (response, span_id) =
+                        dispatch_traced(config, request, &method, peer_addr, &env, guard.scope());
                     (response.await, span_id)
                 }
             };
             #[cfg(not(feature = "tracing"))]
-            let response = dispatch(request, peer_addr, &env, cancellation_token, shutdown).await;
+            let response = dispatch(request, peer_addr, &env, guard.scope()).await;
 
-            finalize_response(
+            guard.complete(finalize_response(
                 method,
                 response,
                 &env,
@@ -167,7 +178,7 @@ impl Scope {
                 span_id,
                 #[cfg(feature = "tls")]
                 hsts,
-            )
+            ))
         }
     }
 }
@@ -178,12 +189,14 @@ impl Scope {
 ///
 /// A plain function, so that nothing it reads or moves is kept in the future of the request:
 /// what it returns holds the request once, inside the future of the pipeline.
+///
+/// `(connection, request_id)` are the request's connection and its number on it, from which
+/// the request scope makes the request's token when it is extracted.
 fn dispatch(
     request: Request<Incoming>,
     peer_addr: SocketAddr,
     env: &AppEnv,
-    cancellation_token: CancellationToken,
-    shutdown: Arc<ShutdownHandle>,
+    (connection, request_id): (Arc<ConnectionState>, u64),
 ) -> impl Future<Output = HttpResult> + Send {
     {
         let headers = request.headers();
@@ -304,8 +317,8 @@ fn dispatch(
 
     let scope = HttpRequestScope {
         client_ip: ClientIp(peer_addr),
-        cancellation_token,
-        shutdown,
+        connection,
+        request_id,
         body_limit,
         params,
         #[cfg(feature = "ws")]
@@ -369,8 +382,7 @@ fn dispatch_traced<'a>(
     method: &Method,
     peer_addr: SocketAddr,
     env: &'a AppEnv,
-    cancellation_token: CancellationToken,
-    shutdown: Arc<ShutdownHandle>,
+    connection: (Arc<ConnectionState>, u64),
 ) -> (
     TracedRequest<impl Future<Output = HttpResult> + Send + use<'a>>,
     Option<Id>,
@@ -381,9 +393,9 @@ fn dispatch_traced<'a>(
     let watch = SlowPollWatch::new(config, method, uri);
 
     let response = if span.is_disabled() {
-        dispatch(request, peer_addr, env, cancellation_token, shutdown)
+        dispatch(request, peer_addr, env, connection)
     } else {
-        span.in_scope(|| dispatch(request, peer_addr, env, cancellation_token, shutdown))
+        span.in_scope(|| dispatch(request, peer_addr, env, connection))
     };
     (TracedRequest::new(response, span, watch), span_id)
 }

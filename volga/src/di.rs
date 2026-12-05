@@ -4,11 +4,19 @@
 //!
 //! - a **singleton** ([`App::add_singleton`]) - one instance for the whole app, shared by
 //!   every request at once;
-//! - a **scoped** service ([`App::add_scoped`] and the other `add_scoped_*` methods) - one
-//!   instance per request, shared by every handler argument and middleware that resolves it
-//!   during that request;
-//! - a **transient** service ([`App::add_transient`] and the other `add_transient_*`
+//! - a **scoped** service ([`App::add_scoped_factory`] and the other `add_scoped*` methods) -
+//!   one instance per request, shared by every handler argument and middleware that resolves
+//!   it during that request;
+//! - a **transient** service ([`App::add_transient_factory`] and the other `add_transient*`
 //!   methods) - a new instance every time it is resolved.
+//!
+//! A scoped or transient service built from other services is registered with a factory
+//! whose arguments are those services: `app.add_scoped_factory(|db: Dc<Db>| Ok(Repo { db }))`.
+//! The factory's signature is its list of dependencies, so the startup check below sees them
+//! with nothing declared by hand. A factory with arguments returns `Result<T, Error>` with
+//! the DI [`Error`](error::Error); one without them returns the service itself. A type with
+//! no dependencies can use `_default`, and a hand-written [`Inject`] is the fallback for
+//! construction a closure cannot express - see [`App::add_scoped`].
 //!
 //! [`Dc<T>`] gives a handler `&T`. A singleton or a scoped service whose state changes while
 //! the app runs keeps that state behind interior mutability - a [`Mutex`](std::sync::Mutex),
@@ -119,49 +127,45 @@ impl App {
         self
     }
 
-    /// Registers scoped service
+    /// Registers a scoped service constructed by `factory`
+    ///
+    /// The container calls `factory` once per request, the first time the service is
+    /// resolved, and every handler argument and middleware resolving it during that request
+    /// shares the result.
+    ///
+    /// The factory's arguments are its dependencies: each is resolved before the call, and
+    /// [`App::run`] reads them from the signature to check at startup that they are
+    /// registered, so nothing has to be declared by hand.
+    ///
+    /// - A factory with no arguments returns the service: `|| Service::new()`.
+    /// - A factory with arguments returns `Result<T, Error>` with the DI
+    ///   [`Error`](error::Error): the arguments are resolved before the call, and constructing
+    ///   the service may still fail. Return `Ok(..)` when it cannot.
+    /// - It takes up to five arguments, each an [`Inject`] type, normally [`Dc<T>`].
+    /// - A [`Container`] argument declares nothing, so what the factory resolves through it is
+    ///   not checked at startup.
     ///
     /// # Example
     /// ```no_run
-    /// use volga::{App, di::{Container, Inject, error::Error}};
+    /// use volga::{App, di::Dc};
     ///
-    /// #[derive(Clone)]
-    /// struct ScopedService;
+    /// #[derive(Default)]
+    /// struct Db;
     ///
-    /// impl Inject for ScopedService {
-    ///     fn inject(_: &Container) -> Result<Self, Error> {
-    ///         Ok(Self)
-    ///     }
+    /// struct Repo {
+    ///     db: Dc<Db>,
     /// }
     ///
-    /// let mut app = App::new();
-    /// app.add_scoped::<ScopedService>();
-    /// ```
-    pub fn add_scoped<T: Inject + 'static>(&mut self) -> &mut Self {
-        self.container.register_scoped::<T>();
-        self
-    }
-
-    /// Registers scoped service that required to be resolved via factory
-    ///
-    /// > **Note:** Provided factory function will be called once per scope
-    /// > and the result will be available and reused per this scope lifetime.
-    ///
-    /// # Example
-    /// ```no_run
-    /// use volga::App;
-    ///
-    /// #[derive(Clone)]
-    /// struct ScopedService;
-    ///
-    /// impl ScopedService {
-    ///     fn new() -> Self {
-    ///         ScopedService
-    ///     }
-    /// }
+    /// struct RequestClock;
     ///
     /// let mut app = App::new();
-    /// app.add_scoped_factory(|| ScopedService::new());
+    /// app.add_singleton(Db::default());
+    ///
+    /// // No arguments: returns the service
+    /// app.add_scoped_factory(|| RequestClock);
+    ///
+    /// // With arguments: returns `Result`, and `Db` is checked at startup
+    /// app.add_scoped_factory(|db: Dc<Db>| Ok(Repo { db }));
     /// ```
     pub fn add_scoped_factory<T, F, Args>(&mut self, factory: F) -> &mut Self
     where
@@ -173,7 +177,7 @@ impl App {
         self
     }
 
-    /// Registers scoped service that required to be resolved as [`Default`]
+    /// Registers a scoped service constructed by [`Default::default`]
     ///
     /// > **Note:** the [`Default::default`] method will be called once per scope
     /// > and the result will be available and reused per this scope lifetime.
@@ -196,49 +200,73 @@ impl App {
         self
     }
 
-    /// Registers transient service
+    /// Registers a scoped service constructed by its own [`Inject`] implementation
+    ///
+    /// This is the fallback for construction a closure cannot express; a service built from
+    /// other services is usually registered with [`add_scoped_factory`](Self::add_scoped_factory).
+    /// [`Inject::inject`] resolves its dependencies through the [`Container`], which the
+    /// startup check cannot see, so declare each of them in [`Inject::dependencies`] as well:
+    /// a dependency left out there is not checked.
     ///
     /// # Example
     /// ```no_run
-    /// use volga::{App, di::{Container, Inject, error::Error}};
+    /// use volga::{App, di::{Container, Dependencies, Inject, error::Error}};
     ///
-    /// #[derive(Clone)]
-    /// struct TransientService;
+    /// #[derive(Default, Clone)]
+    /// struct Db;
     ///
-    /// impl Inject for TransientService {
-    ///     fn inject(_: &Container) -> Result<Self, Error> {
-    ///         Ok(Self)
+    /// struct Repo {
+    ///     db: Db,
+    /// }
+    ///
+    /// impl Inject for Repo {
+    ///     fn inject(container: &Container) -> Result<Self, Error> {
+    ///         Ok(Self { db: container.resolve::<Db>()? })
+    ///     }
+    ///
+    ///     fn dependencies(deps: &mut Dependencies) {
+    ///         deps.add::<Db>();
     ///     }
     /// }
     ///
     /// let mut app = App::new();
-    /// app.add_transient::<TransientService>();
+    /// app.add_singleton(Db::default());
+    /// app.add_scoped::<Repo>();
     /// ```
-    pub fn add_transient<T: Inject + 'static>(&mut self) -> &mut Self {
-        self.container.register_transient::<T>();
+    pub fn add_scoped<T: Inject + 'static>(&mut self) -> &mut Self {
+        self.container.register_scoped::<T>();
         self
     }
 
-    /// Registers transient service that required to be resolved via factory
+    /// Registers a transient service constructed by `factory`
     ///
-    /// > **Note:** Provided factory function will be called
-    /// > every time once this service requested.
+    /// The container calls `factory` every time the service is resolved. The factory follows
+    /// the rules of [`add_scoped_factory`](Self::add_scoped_factory): its arguments are its
+    /// dependencies and are checked at startup, a factory with no arguments returns the
+    /// service, and one with arguments returns `Result<T, Error>` with the DI
+    /// [`Error`](error::Error).
     ///
     /// # Example
     /// ```no_run
-    /// use volga::App;
+    /// use volga::{App, di::Dc};
     ///
-    /// #[derive(Clone)]
-    /// struct TransientService;
-    ///
-    /// impl TransientService {
-    ///     fn new() -> Self {
-    ///         TransientService
-    ///     }
+    /// #[derive(Default)]
+    /// struct Config {
+    ///     prefix: String,
     /// }
     ///
+    /// struct IdGenerator;
+    ///
+    /// struct OrderId(String);
+    ///
     /// let mut app = App::new();
-    /// app.add_transient_factory(|| TransientService::new());
+    /// app.add_singleton(Config::default());
+    ///
+    /// // No arguments: returns the service
+    /// app.add_transient_factory(|| IdGenerator);
+    ///
+    /// // With arguments: returns `Result`, and `Config` is checked at startup
+    /// app.add_transient_factory(|config: Dc<Config>| Ok(OrderId(format!("{}-1", config.prefix))));
     /// ```
     pub fn add_transient_factory<T, F, Args>(&mut self, factory: F) -> &mut Self
     where
@@ -250,7 +278,7 @@ impl App {
         self
     }
 
-    /// Registers transient service that required to be resolved as [`Default`]
+    /// Registers a transient service constructed by [`Default::default`]
     ///
     /// > **Note:** the [`Default::default`] method will be called
     /// > every time once this service requested.
@@ -270,6 +298,34 @@ impl App {
         T: Default + Send + Sync + 'static,
     {
         self.container.register_transient_default::<T>();
+        self
+    }
+
+    /// Registers a transient service constructed by its own [`Inject`] implementation
+    ///
+    /// The fallback for construction a closure cannot express, as for
+    /// [`add_scoped`](Self::add_scoped): a service built from other services is usually
+    /// registered with [`add_transient_factory`](Self::add_transient_factory), and an
+    /// [`Inject`] implementation declares what it resolves in [`Inject::dependencies`] for the
+    /// startup check to see it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, di::{Container, Inject, error::Error}};
+    ///
+    /// struct TransientService;
+    ///
+    /// impl Inject for TransientService {
+    ///     fn inject(_: &Container) -> Result<Self, Error> {
+    ///         Ok(Self)
+    ///     }
+    /// }
+    ///
+    /// let mut app = App::new();
+    /// app.add_transient::<TransientService>();
+    /// ```
+    pub fn add_transient<T: Inject + 'static>(&mut self) -> &mut Self {
+        self.container.register_transient::<T>();
         self
     }
 }

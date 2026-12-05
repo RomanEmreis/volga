@@ -11,6 +11,26 @@ pub type CancellationToken = TokenGuard;
 
 /// Wraps the [`tokio_util::sync::CancellationToken`]
 ///
+/// The request's token is cancelled when its response is no longer wanted:
+///
+/// - the client gives up on the request - it closes the connection, or over HTTP/2 resets the
+///   request's stream - before the response is sent, which drops the handler's future;
+/// - the body of the response is dropped before it ends, such as an SSE stream whose client
+///   has gone;
+/// - the connection fails, or the shutdown timeout closes it.
+///
+/// A response sent in full leaves it alone, so work a handler hands off with it, such as a
+/// spawned task, keeps running afterwards until the connection fails or closes on a
+/// shutdown timeout. A shutdown that has just started does not cancel it either: the
+/// requests in flight are still answered. See [`ShutdownHandle`](crate::ShutdownHandle) for
+/// that signal.
+///
+/// Each request has a token of its own, a child of its connection's, so a stream reset over
+/// HTTP/2 cancels that request alone. It is made the first time it is extracted, and a
+/// middleware and the handler extracting it in one request get the same one; a request that
+/// never extracts it makes none. Cancelling it from a handler notifies its clones and closes
+/// nothing.
+///
 /// # Example
 /// ```no_run
 /// use volga::{HttpResult, CancellationToken, ok};
@@ -68,9 +88,10 @@ impl Clone for TokenGuard {
 impl FromRequestHead for TokenGuard {
     #[inline]
     fn from_head(head: &RequestHead<'_>) -> Result<Self, Error> {
+        // Made by the first extraction, so a request that never asks for it makes nothing
         let token = head
             .scope()
-            .map(|s| s.cancellation_token.clone())
+            .map(|s| s.connection.request_token(s.request_id))
             .unwrap_or_default();
 
         Ok(Self::new(token))
@@ -82,17 +103,19 @@ impl FromRequestHead for TokenGuard {
 
 #[cfg(test)]
 mod tests {
+    use crate::app::request_token::ConnectionState;
     use crate::http::RequestHead;
     use crate::http::endpoints::args::cancellation_token::TokenGuard;
     use crate::http::endpoints::args::{FromPayload, FromRequestRef, Payload};
     use crate::http::request_scope::HttpRequestScope;
-    use crate::{HttpBody, HttpRequest};
+    use crate::{HttpBody, HttpRequest, ShutdownHandle};
     use hyper::Request;
     use tokio_util::sync::CancellationToken as TokioCancellationToken;
 
+    /// A scope on a connection whose own token is `token`
     fn make_scope_with_token(token: TokioCancellationToken) -> HttpRequestScope {
         HttpRequestScope {
-            cancellation_token: token,
+            connection: std::sync::Arc::new(ConnectionState::new(token, ShutdownHandle::new())),
             ..HttpRequestScope::default()
         }
     }

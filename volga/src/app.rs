@@ -80,6 +80,7 @@ mod greeter;
 #[cfg(feature = "static-files")]
 mod host_env;
 pub(crate) mod pipeline;
+pub(crate) mod request_token;
 pub mod router;
 pub(crate) mod scope;
 pub(crate) mod shutdown;

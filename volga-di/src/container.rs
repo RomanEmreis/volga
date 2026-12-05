@@ -467,7 +467,8 @@ impl ContainerBuilder {
         self.declare::<T>(Vec::new());
     }
 
-    /// Register a scoped service
+    /// Register a scoped service constructed by `factory`, whose arguments are its
+    /// dependencies (see [`GenericFactory`])
     pub fn register_scoped_factory<T, F, Args>(&mut self, factory: F)
     where
         T: Send + Sync + 'static,
@@ -482,7 +483,7 @@ impl ContainerBuilder {
         self.declare::<T>(Dependencies::of::<Args>());
     }
 
-    /// Register a transient service that required to be resolved as [`Default`]
+    /// Register a scoped service that required to be resolved as [`Default`]
     pub fn register_scoped_default<T>(&mut self)
     where
         T: Default + Send + Sync + 'static,
@@ -490,7 +491,7 @@ impl ContainerBuilder {
         self.register_scoped_factory(T::default);
     }
 
-    /// Register a transient service that required to be resolved as [`Inject`]
+    /// Register a scoped service that required to be resolved as [`Inject`]
     pub fn register_scoped<T: Inject + 'static>(&mut self) {
         self.services.insert(
             TypeId::of::<T>(),
@@ -500,7 +501,8 @@ impl ContainerBuilder {
         self.declare::<T>(Dependencies::of::<T>());
     }
 
-    /// Register a transient service
+    /// Register a transient service constructed by `factory`, whose arguments are its
+    /// dependencies (see [`GenericFactory`])
     pub fn register_transient_factory<T, F, Args>(&mut self, factory: F)
     where
         T: Send + Sync + 'static,

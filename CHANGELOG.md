@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# Unreleased
+
+## Added
+* `GenericFactory` carries a `#[diagnostic::on_unimplemented]` that states the rule a factory follows: one with arguments returns `Result<T, Error>` with the DI error, one without them returns `T`, and it takes up to five `Inject` arguments. `app.add_scoped_factory(|db: Dc<Db>| Repo { db })` failed with "the trait bound `{closure}: GenericFactory<_>` is not satisfied" and nothing about the return type; it now says the closure is not a factory and how one with arguments is written. (#297)
+* `docs/api-design.md` has a rule on dependencies: a registration learns what it needs from the signature it is given, as handlers and factories do, and a hand-written declaration (`Inject::dependencies`, `FromRequestHead::dependencies`) is the fallback for what a signature cannot show. (#297)
+
+## Changed
+* The documentation of the DI registrations leads with a factory taking `Dc<T>` arguments, whose dependencies `App::run` reads from its signature, then `_default`, then a hand-written `Inject`, which has to declare in `dependencies` what it resolves in `inject` for the startup check to see it. `add_scoped_factory`, `add_transient_factory` and `GenericFactory` state the factory rules, and the `dependency_injection` example registers its scoped `RequestLog` through a factory instead of an `Inject` with a hand-kept `dependencies`. (#297)
+
+## Fixed
+* A request's `CancellationToken` is cancelled when an HTTP/2 client gives up on the request. It was the connection's token, cancelled only when the connection failed or the shutdown timeout closed it, and an HTTP/2 client resetting a stream, or closing its connection cleanly, ends no connection with an error: the handler's future was dropped, and work it had handed off with the token, such as a spawned task, kept running. Each request has a token of its own now, a child of its connection's, cancelled when the future of the request or the body of its response is dropped before it ends, so a stream reset cancels that request alone, and an SSE stream whose client has gone cancels it over either protocol. A response sent in full leaves it as before. The token is made the first time it is extracted and taken back when the request is answered or dropped, so a request that does not extract it makes none and pays two loads of an atomic counter; the connection's token, whose clone and drop lock its mutex, is no longer cloned for every request. (#319)
+
 # 0.15.2
 
 ## Added
