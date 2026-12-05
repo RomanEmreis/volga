@@ -8,14 +8,14 @@ pub fn memchr_contains(needle: u8, haystack: &[u8]) -> bool {
     memchr::memchr(needle, haystack).is_some()
 }
 
-/// Splits a byte slice by a delimiter using [`memchr::memchr_iter`]
+/// Splits a byte slice into lines at `\n`, `\r` and `\r\n`, the line breaks of an event
+/// stream (HTML Living Standard, "Parsing an event stream"), using [`memchr::memchr2`].
+///
+/// A `\r\n` is one line break. There is always at least one line: an empty slice is one
+/// empty line, and a line break at the end is followed by one.
 #[inline]
-pub(crate) fn memchr_split(delimiter: u8, value: &[u8]) -> MemchrSplitIter<'_> {
-    MemchrSplitIter {
-        value,
-        iter: memchr_iter(delimiter, value),
-        last: 0,
-    }
+pub(crate) fn memchr_split_lines(value: &[u8]) -> MemchrSplitLines<'_> {
+    MemchrSplitLines { rest: Some(value) }
 }
 
 /// Splits a string slice by an ASCII delimiter using [`memchr::memchr_iter`], excluding
@@ -38,11 +38,10 @@ pub(crate) fn memchr_split_nonempty(delimiter: u8, value: &str) -> MemchrSplitNo
     }
 }
 
-/// An iterator over the substrings of a byte slice separated by a delimiter
-pub(crate) struct MemchrSplitIter<'a> {
-    value: &'a [u8],
-    iter: memchr::Memchr<'a>,
-    last: usize,
+/// An iterator over the lines of a byte slice, see [`memchr_split_lines`].
+pub(crate) struct MemchrSplitLines<'a> {
+    /// What follows the last line break found, `None` once the last line is yielded.
+    rest: Option<&'a [u8]>,
 }
 
 /// An iterator over the substrings of a string slice separated by an ASCII delimiter,
@@ -79,22 +78,23 @@ impl<'a> Iterator for MemchrSplitNonEmpty<'a> {
     }
 }
 
-impl<'a> Iterator for MemchrSplitIter<'a> {
+impl<'a> Iterator for MemchrSplitLines<'a> {
     type Item = &'a [u8];
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(pos) = self.iter.next() {
-            let start = self.last;
-            self.last = pos + 1;
-            Some(&self.value[start..pos])
-        } else if self.last > self.value.len() {
-            None
-        } else {
-            let tail = &self.value[self.last..];
-            self.last = self.value.len() + 1;
-            Some(tail)
-        }
+        let rest = self.rest?;
+        let Some(end) = memchr::memchr2(b'\n', b'\r', rest) else {
+            self.rest = None;
+            return Some(rest);
+        };
+
+        let (line, tail) = rest.split_at(end);
+        self.rest = Some(match tail {
+            [b'\r', b'\n', tail @ ..] | [_, tail @ ..] => tail,
+            [] => &[],
+        });
+        Some(line)
     }
 }
 
@@ -102,20 +102,40 @@ impl<'a> Iterator for MemchrSplitIter<'a> {
 mod tests {
     use super::*;
 
+    fn lines(value: &str) -> Vec<&str> {
+        memchr_split_lines(value.as_bytes())
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect()
+    }
+
     #[test]
-    fn it_splits_str() {
-        let str = "asdsa,faf,dfd,dfffffff,fdfsdfdsfd,";
+    fn it_splits_lines() {
+        assert_eq!(lines("a\nb\rc\r\nd"), ["a", "b", "c", "d"]);
+    }
 
-        let parts = memchr_split(b',', str.as_bytes()).collect::<Vec<_>>();
+    #[test]
+    fn it_splits_lines_at_breaks_next_to_each_other() {
+        assert_eq!(lines("a\n\rb"), ["a", "", "b"]);
+        assert_eq!(lines("a\n\nb"), ["a", "", "b"]);
+        assert_eq!(lines("a\r\rb"), ["a", "", "b"]);
+        assert_eq!(lines("a\r\n\r\nb"), ["a", "", "b"]);
+        assert_eq!(lines("a\r\r\nb"), ["a", "", "b"]);
+    }
 
-        assert_eq!(parts.len(), 6);
+    #[test]
+    fn it_splits_lines_with_breaks_at_the_ends() {
+        assert_eq!(lines("\na\r"), ["", "a", ""]);
+        assert_eq!(lines("a\r\n"), ["a", ""]);
+        assert_eq!(lines("\r\n"), ["", ""]);
+        assert_eq!(lines("\r"), ["", ""]);
+    }
 
-        assert_eq!(parts[0], b"asdsa");
-        assert_eq!(parts[1], b"faf");
-        assert_eq!(parts[2], b"dfd");
-        assert_eq!(parts[3], b"dfffffff");
-        assert_eq!(parts[4], b"fdfsdfdsfd");
-        assert_eq!(parts[5], b"");
+    #[test]
+    fn it_splits_lines_around_multibyte_characters() {
+        assert_eq!(
+            lines("\u{447}\u{430}\r\u{1f980}\n\u{2028}"),
+            ["\u{447}\u{430}", "\u{1f980}", "\u{2028}"]
+        );
     }
 
     #[test]
@@ -128,13 +148,9 @@ mod tests {
     }
 
     #[test]
-    fn it_splits_empty_str() {
-        let str = "";
-
-        let parts = memchr_split(b',', str.as_bytes()).collect::<Vec<_>>();
-
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0], b"");
+    fn it_splits_empty_str_into_one_empty_line() {
+        assert_eq!(lines(""), [""]);
+        assert_eq!(lines("abc"), ["abc"]);
     }
 
     #[test]

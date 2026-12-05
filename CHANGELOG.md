@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-# Unreleased
+# 0.15.2
 
 ## Added
 * `OpenApiConfig::with_ui_kind` selects the UI that `use_open_api` serves: `OpenApiUi::Swagger`, the default, or `OpenApiUi::Scalar`, the Scalar API Reference 1.85.0, which lists every spec as a source of its own. `with_ui` still enables the UI, and `with_ui_kind` alone does not, so a config file with `ui_enabled = false` keeps it off. The Scalar page turns off its AI agent, which uploads the document to Scalar with the first message, its developer tools and its telemetry, and sets no proxy, so test requests go from the browser to the API directly.
@@ -14,10 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Changed
 * The future that answers a request holds the request once. `Scope::handle_request` and `handle_impl` were `async fn`s, which keep each argument twice in their future, as the argument and as the local it is moved into, and they borrowed the request before moving it on, which kept that local across every `.await` as well; `handle_impl` kept its `HttpRequest` the same way, and was a future of its own inside the other, holding the request once more. What does not wait - the header limits, the request scope, the route, the arguments of the error handler - is settled by a plain function now, which returns the future of the pipeline to await. `Pipeline::execute` returns the future of the middleware chain instead of awaiting it in a future of its own. Without `middleware`, a route's handler is handed its `Arc` and returns a future that owns it, so `RoutePipeline::call` returns that future instead of awaiting it, and the application fallback is called where the pipeline keeps it rather than cloned for the request. The future boxed for every request is 536 bytes instead of 1920 with the default features, 584 instead of 1968 with `tracing`, and 880 instead of 2664 with all of them; all three are now under the 1032 bytes glibc serves from its per-thread cache. A request makes as many allocations as before, about 1 KB smaller in all. Plain text under wrk in Linux containers (1280 connections, 5 rounds against main) served 8-9% more requests a second at 6-7% less server CPU per request, with a p99 of 2.3 ms instead of 2.45. (#330)
+* `sse::Message` copies the data of an event with `memcpy`, where it went through `Extend<u8>` of `BytesMut` and copied it a byte at a time, twice. `json` serializes the value straight into the event, after its `data: `, with no `Vec` in between and no pass to split it into lines, and `Bytes::from(message)` puts the fields into a buffer of their size. A JSON event is copied once after it is serialized instead of three times, and a `data` event twice instead of three times; for a 256 KB JSON event that is 1.3 MB allocated instead of 2.9 MB, against 1.05 MB for `serde_json::to_vec` alone. (#327)
 
 ## Fixed
 * The Swagger UI page wrote the names and paths of the specs into its inline script as JSON strings, which do not escape `<`, so a name or path holding `</script>` ended the script. `<`, `>` and `&` are written as JSON escapes now, in the Scalar page as well.
 * With tracing configured, the `request` span was entered with a guard held across the `.await` of the request, which `tracing` warns against: while the request waited, its worker went on polling other tasks inside the span, so their events were reported as the request's, and the span was left on whichever worker the request ended on. The future of the request now enters the span each time it is polled and leaves it each time it yields, as `Instrument` does, and does not enter it at all when the subscriber does not record it, so the fix costs nothing there. The span is at `TRACE` level, so only a subscriber recording it was affected. (#332)
+
+## Security
+* `sse::Message` wrote `id`, `event` and comments as they were and split `data` only at `\n`, but an event stream ends a line at `\r` and `\r\n` too. A line break in a value ended its field, and a client read the rest of the value as fields of the event: `data("hi\revent: admin")` made the event an `admin` one, and an `id` or a comment holding `\ndata: ...` added to its data. `data`, `append` and `comment` now put each line of a value, split at `\n`, `\r` or `\r\n`, on a line of its own, as `json` does for a `RawValue`, and the client joins the lines of `data` back with `\n`; `event` and `id`, which hold one line, take a value up to its first line break. A `\r\n` in `data` is sent as `\n`, which a client reads the same. (#329)
 
 # 0.15.1
 
