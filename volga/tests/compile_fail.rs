@@ -54,6 +54,15 @@ fn it_reports_claims_derived_for_something_other_than_a_struct() {
     trybuild::TestCases::new().compile_fail("tests/ui/claims/*.rs");
 }
 
+#[test]
+#[cfg(feature = "di")]
+fn it_reports_a_closure_that_is_not_a_di_factory() {
+    if skipped() {
+        return;
+    }
+    trybuild::TestCases::new().compile_fail("tests/ui/di/*.rs");
+}
+
 // The two groups below assert an unsatisfied trait bound, and rustc frames our
 // `#[diagnostic::on_unimplemented]` text with a list of the types that *do* implement the
 // trait - which is exactly the set of built-in extractors the feature set compiled in. Both

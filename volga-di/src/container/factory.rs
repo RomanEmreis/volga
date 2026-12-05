@@ -2,8 +2,52 @@
 
 use super::Error;
 
-/// A trait that describes a generic factory function
-/// that can resolve objects registered in a DI container
+/// A function the container calls to construct a service
+///
+/// A factory's arguments are its dependencies: the container resolves each of them before the
+/// call, and [`ContainerBuilder::validate`](crate::ContainerBuilder::validate) reads them from
+/// the signature, so there is no list of dependencies to keep in step with the body, as there
+/// is for a hand-written [`Inject`](crate::Inject).
+///
+/// - A factory with no arguments returns the service itself: `|| Clock::default()`.
+/// - A factory with arguments returns `Result<T, Error>`: the arguments are resolved before
+///   the call, and constructing the service from them may still fail. `Ok(..)` is the usual
+///   body: `|clock: Clock| Ok(Session { clock })`.
+/// - It takes up to five arguments, each a type implementing [`Inject`](crate::Inject) and
+///   built by it; in volga that is normally `Dc<T>`, which resolves `T` from the container.
+/// - A [`Container`](crate::Container) argument declares nothing, so what the factory resolves
+///   through it is not checked by `validate`: it is found missing when it is first resolved.
+///
+/// # Example
+/// ```
+/// use volga_di::{Container, ContainerBuilder, Inject, error::Error};
+///
+/// struct Clock;
+///
+/// impl Inject for Clock {
+///     fn inject(_: &Container) -> Result<Self, Error> {
+///         Ok(Clock)
+///     }
+/// }
+///
+/// struct Session {
+///     clock: Clock,
+/// }
+///
+/// let mut builder = ContainerBuilder::new();
+/// builder.register_scoped_factory(|clock: Clock| Ok(Session { clock }));
+/// assert!(builder.validate().is_ok());
+///
+/// let container = builder.build();
+/// assert!(container.resolve_shared::<Session>().is_ok());
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a factory the DI container can call",
+    label = "not a factory",
+    note = "a factory with no arguments returns the service itself: `|| Service::new()`",
+    note = "a factory with arguments returns `Result<Service, Error>` with the DI error (`volga::di::error::Error`): `|db: Dc<Db>| Ok(Repo {{ db }})`",
+    note = "it takes up to five arguments, each an `Inject` type such as `Dc<T>`, and must be `Send + Sync + 'static`"
+)]
 pub trait GenericFactory<Args>: Send + Sync + 'static {
     /// A type of object that will be resolved
     type Output;

@@ -21,7 +21,7 @@ use hyper::server::conn::http2::Builder;
 impl<I: Send + Read + Write + Unpin + 'static> Server<I> {
     #[inline]
     pub(super) async fn serve_core(self, scope: Scope, env: Arc<AppEnv>, watcher: Watcher) {
-        let scoped_cancellation_token = scope.cancellation_token.clone();
+        let scoped_cancellation_token = scope.connection_token();
 
         #[cfg(any(feature = "ws", feature = "http1"))]
         {

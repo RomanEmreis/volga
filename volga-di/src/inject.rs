@@ -6,7 +6,11 @@ use std::any::TypeId;
 
 /// A trait that adds the ability to inject dependencies when resolving a type from the DI container
 ///
-/// If it's required to construct a `struct` from other dependencies, the `Inject` can be implemented manually
+/// A service constructed from other services is usually registered with a factory, whose
+/// arguments declare its dependencies (see [`GenericFactory`](crate::GenericFactory)).
+/// Implementing `Inject` by hand is the fallback for construction a closure cannot express:
+/// what it resolves in [`inject`](Self::inject) it declares again in
+/// [`dependencies`](Self::dependencies), and nothing compares the two.
 ///
 /// # Example
 /// ```ignore

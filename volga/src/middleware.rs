@@ -131,8 +131,9 @@ impl App {
     ///
     /// The pipeline does not enforce per-request timeouts. If your middleware
     /// performs a long-running or potentially unbounded operation, check the
-    /// [`CancellationToken`](crate::CancellationToken) injected into each
-    /// request's extensions to avoid holding connections open indefinitely:
+    /// request's [`CancellationToken`](crate::CancellationToken), which is cancelled
+    /// when the client gives up on the request, to avoid holding connections open
+    /// indefinitely:
     ///
     /// ```no_run
     /// use volga::{App, CancellationToken, error::Error};

@@ -1,0 +1,21 @@
+error[E0277]: `{closure@$DIR/tests/ui/di/factory_returning_the_service.rs:14:28: 14:40}` is not a factory the DI container can call
+  --> tests/ui/di/factory_returning_the_service.rs:14:28
+   |
+14 |     app.add_scoped_factory(|db: Dc<Db>| Repo { _db: db });
+   |         ------------------ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a factory
+   |         |
+   |         required by a bound introduced by this call
+   |
+   = help: the trait `GenericFactory<_>` is not implemented for closure `{closure@$DIR/tests/ui/di/factory_returning_the_service.rs:14:28: 14:40}`
+   = note: a factory with no arguments returns the service itself: `|| Service::new()`
+   = note: a factory with arguments returns `Result<Service, Error>` with the DI error (`volga::di::error::Error`): `|db: Dc<Db>| Ok(Repo { db })`
+   = note: it takes up to five arguments, each an `Inject` type such as `Dc<T>`, and must be `Send + Sync + 'static`
+note: required by a bound in `di::<impl App>::add_scoped_factory`
+  --> src/di.rs
+   |
+   | impl App {
+...
+   |     pub fn add_scoped_factory<T, F, Args>(&mut self, factory: F) -> &mut Self
+...
+   |         F: GenericFactory<Args, Output = T>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `di::<impl App>::add_scoped_factory`

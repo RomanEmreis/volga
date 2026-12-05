@@ -10,9 +10,9 @@ impl FromRequestHead for ShutdownHandle {
         // A handle that never fires would leave a stream waiting on it running to the end of
         // the shutdown, so a request that did not come through a running server is an error.
         // The server's token is cloned here, for the handler that asked for it, rather than
-        // for every request - see `HttpRequestScope::shutdown`
+        // for every request - see `HttpRequestScope::connection`
         head.scope()
-            .map(|scope| ShutdownHandle::clone(&scope.shutdown))
+            .map(|scope| scope.connection.shutdown().clone())
             .ok_or_else(|| Error::server_error("Server Error: shutdown handle is not available"))
     }
 
@@ -25,6 +25,7 @@ mod tests {
     use super::*;
     use crate::HttpBody;
     use crate::HttpRequest;
+    use crate::app::request_token::ConnectionState;
     use crate::http::FromRequestRef;
     use crate::http::endpoints::args::FromPayload;
     use crate::http::endpoints::args::Payload;
@@ -33,7 +34,10 @@ mod tests {
 
     fn scope_with(shutdown: ShutdownHandle) -> HttpRequestScope {
         HttpRequestScope {
-            shutdown: std::sync::Arc::new(shutdown),
+            connection: std::sync::Arc::new(ConnectionState::new(
+                tokio_util::sync::CancellationToken::new(),
+                shutdown,
+            )),
             ..HttpRequestScope::default()
         }
     }
