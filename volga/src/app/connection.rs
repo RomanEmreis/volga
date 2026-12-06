@@ -247,6 +247,34 @@ impl Connection {
     }
 }
 
+/// Sets `TCP_NODELAY` on `listener` where the sockets it accepts inherit the option from it,
+/// and returns the value each accepted socket still has to be given, if any.
+///
+/// Linux and Android copy the whole TCP state of the listener into the sockets it accepts,
+/// and the Apple platforms copy the `TF_NODELAY` flag, so there one system call on the
+/// listener replaces one per connection. Elsewhere, and if the listener refuses the option,
+/// the value is returned for the accept loop to set on each connection.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub(super) fn set_listener_no_delay(listener: &TcpListener, no_delay: bool) -> Option<bool> {
+    match socket2::SockRef::from(listener).set_tcp_nodelay(no_delay) {
+        Ok(()) => None,
+        Err(_err) => {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                "failed to set TCP_NODELAY on the listener, setting it per connection: {_err:#}"
+            );
+            Some(no_delay)
+        }
+    }
+}
+
+/// Returns the value of `TCP_NODELAY` each accepted socket has to be given: on this platform
+/// the sockets a listener accepts are not known to inherit it from the listener.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+pub(super) fn set_listener_no_delay(_listener: &TcpListener, no_delay: bool) -> Option<bool> {
+    Some(no_delay)
+}
+
 /// Builds the error reported for an address that could not be understood.
 #[inline]
 fn invalid_addr(input: &str, error: AddrError) -> Error {
@@ -328,6 +356,52 @@ fn is_resolvable_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Binds a listener, applies `no_delay` the way `App::run` does, and returns what the
+    /// socket it accepts reports, after the accept loop's own call if one is due.
+    async fn accepted_no_delay(no_delay: bool) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let per_connection = set_listener_no_delay(&listener, no_delay);
+        let addr = listener.local_addr().unwrap();
+
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        let (stream, _) = accepted.unwrap();
+
+        if let Some(no_delay) = per_connection {
+            stream.set_nodelay(no_delay).unwrap();
+        }
+        stream.nodelay().unwrap()
+    }
+
+    #[tokio::test]
+    async fn it_gives_accepted_sockets_no_delay() {
+        assert!(accepted_no_delay(true).await);
+    }
+
+    #[tokio::test]
+    async fn it_leaves_accepted_sockets_without_no_delay() {
+        assert!(!accepted_no_delay(false).await);
+    }
+
+    /// The point of setting the option on the listener: the accepted socket has it with no
+    /// call of its own.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn it_sets_no_delay_once_on_the_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        assert_eq!(set_listener_no_delay(&listener, true), None);
+
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        let (stream, _) = accepted.unwrap();
+
+        assert!(stream.nodelay().unwrap());
+    }
 
     fn default_socket() -> SocketAddr {
         #[cfg(target_os = "windows")]

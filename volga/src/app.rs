@@ -212,7 +212,7 @@ pub struct App {
 
     /// `TCP_NODELAY` flag
     ///
-    /// Default: `false`
+    /// Default: `true`
     no_delay: bool,
 
     /// Determines whether to show a welcome screen
@@ -319,7 +319,7 @@ impl App {
             pipeline: PipelineBuilder::new(),
             connection: Default::default(),
             body_limit: Default::default(),
-            no_delay: false,
+            no_delay: true,
             max_header_count: Limit::Default,
             max_header_size: Limit::Default,
             max_connections: Limit::Default,
@@ -545,15 +545,30 @@ impl App {
         self
     }
 
-    ///Sets the value of the `TCP_NODELAY` option on this socket.
+    /// Enables `TCP_NODELAY` on accepted connections, which disables Nagle's algorithm.
     ///
-    /// If set, this option disables the Nagle algorithm.
-    /// This means that segments are always sent as soon as possible,
-    /// even if there is only a small amount of data.
-    /// When not set, data is buffered until there is a sufficient amount to send out,
-    /// thereby avoiding the frequent sending of small packets.
+    /// With the option set, a segment is sent as soon as there is data for it, however
+    /// little. Without it, the kernel holds back a small write while an earlier one is not
+    /// yet acknowledged, so an SSE event, a streamed chunk or a WebSocket frame can wait for
+    /// the peer's delayed ACK - up to about 40 ms on Linux.
+    ///
+    /// On Linux, Android and Apple platforms the option is set once on the listener, and the
+    /// connections it accepts inherit it; elsewhere it is set on each accepted connection.
+    ///
+    /// Default: *enabled*. See [`App::without_no_delay`] to turn it off.
     pub fn with_no_delay(mut self) -> Self {
         self.no_delay = true;
+        self
+    }
+
+    /// Disables `TCP_NODELAY` on accepted connections, which leaves Nagle's algorithm on.
+    ///
+    /// The kernel then coalesces small writes into fewer segments, at the price of the delay
+    /// described in [`App::with_no_delay`].
+    ///
+    /// Default: `TCP_NODELAY` is *enabled*.
+    pub fn without_no_delay(mut self) -> Self {
+        self.no_delay = false;
         self
     }
 
@@ -891,7 +906,9 @@ impl App {
 
         let socket = tcp_listener.local_addr()?;
 
-        let no_delay = self.no_delay;
+        // `None` when the connections the listener accepts inherit `TCP_NODELAY` from it,
+        // which saves a system call per connection; otherwise the value each one is given
+        let no_delay = connection::set_listener_no_delay(&tcp_listener, self.no_delay);
 
         // Built here, where the app is still whole, and said further down. The greeter and
         // the `listening on` line beside it are what an operator - and a readiness check
@@ -1011,7 +1028,9 @@ impl App {
                 None => None,
             };
 
-            if let Err(_err) = stream.set_nodelay(no_delay) {
+            if let Some(no_delay) = no_delay
+                && let Err(_err) = stream.set_nodelay(no_delay)
+            {
                 #[cfg(feature = "tracing")]
                 tracing::warn!("failed to set TCP_NODELAY on incoming connection: {_err:#}");
             }
@@ -1382,6 +1401,21 @@ mod tests {
         let RequestBodyLimit::Disabled = app.body_limit else {
             panic!()
         };
+    }
+
+    #[test]
+    fn it_enables_no_delay_by_default() {
+        assert!(App::new().no_delay);
+    }
+
+    #[test]
+    fn it_disables_no_delay() {
+        assert!(!App::new().without_no_delay().no_delay);
+    }
+
+    #[test]
+    fn it_enables_no_delay_again() {
+        assert!(App::new().without_no_delay().with_no_delay().no_delay);
     }
 
     #[test]

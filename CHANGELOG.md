@@ -9,9 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Added
 * `GenericFactory` carries a `#[diagnostic::on_unimplemented]` that states the rule a factory follows: one with arguments returns `Result<T, Error>` with the DI error, one without them returns `T`, and it takes up to five `Inject` arguments. `app.add_scoped_factory(|db: Dc<Db>| Repo { db })` failed with "the trait bound `{closure}: GenericFactory<_>` is not satisfied" and nothing about the return type; it now says the closure is not a factory and how one with arguments is written. (#297)
+* `App::without_no_delay` turns `TCP_NODELAY` off, now that it is on by default. (#316)
 * `docs/api-design.md` has a rule on dependencies: a registration learns what it needs from the signature it is given, as handlers and factories do, and a hand-written declaration (`Inject::dependencies`, `FromRequestHead::dependencies`) is the fallback for what a signature cannot show. (#297)
 
 ## Changed
+* `TCP_NODELAY` is on by default, as in actix-web 4.19, ntex-server 4.6.1 and axum's `main`. It was off unless `with_no_delay` was called, and with Nagle's algorithm on, a small write that follows another one - an SSE event, a streamed chunk, a WebSocket frame, a body written apart from its head - could wait for the peer's delayed ACK, up to about 40 ms on Linux. `without_no_delay` turns it off; `with_no_delay` stays and turns it back on. On Linux, Android and Apple platforms the option is set once on the listener, whose accepted sockets inherit it, instead of on each connection. (#316)
 * The documentation of the DI registrations leads with a factory taking `Dc<T>` arguments, whose dependencies `App::run` reads from its signature, then `_default`, then a hand-written `Inject`, which has to declare in `dependencies` what it resolves in `inject` for the startup check to see it. `add_scoped_factory`, `add_transient_factory` and `GenericFactory` state the factory rules, and the `dependency_injection` example registers its scoped `RequestLog` through a factory instead of an `Inject` with a hand-kept `dependencies`. (#297)
 
 ## Fixed

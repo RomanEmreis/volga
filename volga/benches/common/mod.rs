@@ -129,12 +129,7 @@ impl Harness {
         S: FnOnce(&mut App) + Send + 'static,
     {
         let addr = serve(profile.server_workers, move |listener| async move {
-            let mut app = configure(
-                App::new()
-                    .with_no_delay()
-                    .without_body_limit()
-                    .without_greeter(),
-            );
+            let mut app = configure(App::new().without_body_limit().without_greeter());
             setup(&mut app);
             _ = app.run_with_std_listener(listener).await;
         });
