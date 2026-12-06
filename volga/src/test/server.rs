@@ -177,7 +177,7 @@ impl TestServerBuilder {
         let routes = self.routes;
 
         let server_handle = tokio::spawn(async move {
-            let mut app = App::new().with_no_delay().without_greeter();
+            let mut app = App::new().without_greeter();
 
             if let Some(config) = app_config {
                 app = config(app);
