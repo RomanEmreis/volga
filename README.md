@@ -93,11 +93,11 @@ Runtime: Linux containers (Colima)
 Running 30s test @ http://volga:7878/plaintext
   8 threads and 512 connections
   Thread Stats   Avg      Stdev     Max   +/- Stdev
-    Latency   471.31us  214.79us  10.39ms   70.51%
-    Req/Sec   133.91k     3.51k  156.38k    85.17%
-  31979551 requests in 30.03s, 3.87GB read
-Requests/sec: 1064931.96
-Transfer/sec:    132.03MB
+    Latency   430.44us  194.14us   9.53ms   72.30%
+    Req/Sec   146.66k     3.37k  174.78k    87.71%
+  35020027 requests in 30.03s, 4.24GB read
+Requests/sec: 1166211.06
+Transfer/sec:    144.58MB
 ```
 
 > ⚠️ Benchmark results are provided for reference only.
