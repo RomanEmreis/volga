@@ -62,10 +62,6 @@ volga-oauth-core   = { workspace = true, optional = true }
 volga-open-api     = { workspace = true, optional = true }
 volga-rate-limiter = { workspace = true, optional = true }
 
-# Sets `TCP_NODELAY` on the listener, where the accepted sockets inherit it
-[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
-socket2 = "0.6.4"
-
 [dev-dependencies]
 base64 = { workspace = true }
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }

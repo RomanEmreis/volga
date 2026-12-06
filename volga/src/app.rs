@@ -215,6 +215,11 @@ pub struct App {
     /// Default: `true`
     no_delay: bool,
 
+    /// Length of the queue of connections waiting to be accepted on the listener the app binds
+    ///
+    /// Default: 1024
+    backlog: u32,
+
     /// Determines whether to show a welcome screen
     ///
     /// Default: `true`
@@ -320,6 +325,7 @@ impl App {
             connection: Default::default(),
             body_limit: Default::default(),
             no_delay: true,
+            backlog: connection::DEFAULT_BACKLOG,
             max_header_count: Limit::Default,
             max_header_size: Limit::Default,
             max_connections: Limit::Default,
@@ -552,8 +558,11 @@ impl App {
     /// yet acknowledged, so an SSE event, a streamed chunk or a WebSocket frame can wait for
     /// the peer's delayed ACK - up to about 40 ms on Linux.
     ///
-    /// On Linux, Android and Apple platforms the option is set once on the listener, and the
-    /// connections it accepts inherit it; elsewhere it is set on each accepted connection.
+    /// On Linux, Android and Apple platforms [`App::run`] sets the option on the listener it
+    /// binds, before the listener starts to listen, and the connections it accepts inherit it.
+    /// Elsewhere, and on a listener passed to [`App::run_with_listener`] or
+    /// [`App::run_with_std_listener`], where connections may already be waiting, it is set on
+    /// each accepted connection.
     ///
     /// Default: *enabled*. See [`App::without_no_delay`] to turn it off.
     pub fn with_no_delay(mut self) -> Self {
@@ -569,6 +578,33 @@ impl App {
     /// Default: `TCP_NODELAY` is *enabled*.
     pub fn without_no_delay(mut self) -> Self {
         self.no_delay = false;
+        self
+    }
+
+    /// Sets the length of the queue of connections that have completed the handshake and wait
+    /// to be accepted on the listener [`App::run`] binds.
+    ///
+    /// Once the queue is full, the kernel drops new connections until the app accepts some
+    /// of the waiting ones, and a client then retries its handshake after a second or more. A
+    /// longer queue absorbs a larger burst of new connections; under a sustained overload it
+    /// also keeps clients waiting longer before they give up.
+    ///
+    /// The kernel caps the value at its own limit: `net.core.somaxconn` on Linux (4096 since
+    /// Linux 5.4) and `kern.ipc.somaxconn` on Apple platforms (128 by default).
+    ///
+    /// A listener passed to [`App::run_with_listener`] or [`App::run_with_std_listener`] keeps
+    /// the queue it was given when it started to listen: set it where the listener is created.
+    ///
+    /// Default: 1024
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_backlog(4096);
+    /// ```
+    pub fn with_backlog(mut self, backlog: u32) -> Self {
+        self.backlog = backlog;
         self
     }
 
@@ -795,11 +831,15 @@ impl App {
     /// # Errors
     /// Returns an `io::Error` if the server fails to start or encounters a fatal error.
     pub async fn run(self) -> io::Result<()> {
-        let tcp_listener = self.connection.bind().await?;
-        self.run_internal(tcp_listener).await
+        let (tcp_listener, no_delay) = self.connection.bind(self.backlog, self.no_delay).await?;
+        self.run_internal(tcp_listener, no_delay).await
     }
 
     /// Runs the [`App`] using the custom [`tokio::net::TcpListener`] in the current asynchronous runtime.
+    ///
+    /// The listener is used as it is: its backlog, socket options and address stay as the
+    /// code that created it set them, so [`App::bind`] and [`App::with_backlog`] do not apply.
+    /// `TCP_NODELAY` is set on each connection it accepts, see [`App::with_no_delay`].
     ///
     /// This method must be called inside an existing asynchronous context,
     /// typically from within a function annotated with `#[tokio::main]` or a manually started runtime.
@@ -829,10 +869,16 @@ impl App {
         self,
         tcp_listener: TcpListener,
     ) -> impl Future<Output = io::Result<()>> {
-        self.run_internal(tcp_listener)
+        // Connections may already wait in the backlog of a listener the app is handed, and
+        // those do not take an option set on it now, so each one is given it
+        let no_delay = Some(self.no_delay);
+        self.run_internal(tcp_listener, no_delay)
     }
 
     /// Runs the [`App`] using the custom [`std::net::TcpListener`] in the current asynchronous runtime.
+    ///
+    /// As with [`App::run_with_listener`], the listener is used as it is, and only switched to
+    /// non-blocking mode: [`App::bind`] and [`App::with_backlog`] do not apply to it.
     ///
     /// This method must be called inside an existing asynchronous context,
     /// typically from within a function annotated with `#[tokio::main]` or a manually started runtime.
@@ -864,11 +910,19 @@ impl App {
     ) -> io::Result<()> {
         tcp_listener.set_nonblocking(true)?;
         let tcp_listener = TcpListener::from_std(tcp_listener)?;
-        self.run_internal(tcp_listener).await
+        // As in `run_with_listener`: each connection is given the option
+        let no_delay = Some(self.no_delay);
+        self.run_internal(tcp_listener, no_delay).await
     }
 
+    /// `no_delay` is the value of `TCP_NODELAY` each accepted connection is given, `None` when
+    /// the listener had it before it started to listen and every connection inherits it.
     #[inline]
-    async fn run_internal(mut self, tcp_listener: TcpListener) -> io::Result<()> {
+    async fn run_internal(
+        mut self,
+        tcp_listener: TcpListener,
+        no_delay: Option<bool>,
+    ) -> io::Result<()> {
         #[cfg(all(debug_assertions, feature = "openapi"))]
         if self.openapi.is_configure_but_not_exposed() {
             #[cfg(feature = "tracing")]
@@ -905,10 +959,6 @@ impl App {
         }
 
         let socket = tcp_listener.local_addr()?;
-
-        // `None` when the connections the listener accepts inherit `TCP_NODELAY` from it,
-        // which saves a system call per connection; otherwise the value each one is given
-        let no_delay = connection::set_listener_no_delay(&tcp_listener, self.no_delay);
 
         // Built here, where the app is still whole, and said further down. The greeter and
         // the `listening on` line beside it are what an operator - and a readiness check
@@ -1416,6 +1466,16 @@ mod tests {
     #[test]
     fn it_enables_no_delay_again() {
         assert!(App::new().without_no_delay().with_no_delay().no_delay);
+    }
+
+    #[test]
+    fn it_uses_default_backlog() {
+        assert_eq!(App::new().backlog, 1024);
+    }
+
+    #[test]
+    fn it_sets_backlog() {
+        assert_eq!(App::new().with_backlog(4096).backlog, 4096);
     }
 
     #[test]

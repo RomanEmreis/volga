@@ -5,9 +5,26 @@ use std::{
     io::{Error, ErrorKind, Result},
     net::{IpAddr, SocketAddr},
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 const DEFAULT_PORT: u16 = 7878;
+
+/// The length of the queue of connections waiting to be accepted on a listener the app binds,
+/// unless [`crate::App::with_backlog`] sets another one.
+///
+/// Larger than the 128 of [`TcpListener::bind`], which the standard library took from the
+/// historical `SOMAXCONN`, so that a burst of new connections does not overflow the queue. The
+/// kernel caps it at its own limit (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on
+/// Apple platforms).
+pub(super) const DEFAULT_BACKLOG: u32 = 1024;
+
+/// Whether the sockets a listener accepts take `TCP_NODELAY` from it: Linux and Android copy
+/// the whole TCP state of the listener into them, and the Apple platforms its `TF_NODELAY` flag.
+const ACCEPTED_SOCKETS_INHERIT_NO_DELAY: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+));
 
 /// Maximum length of a host name, in bytes (RFC 1035, Section 2.3.4).
 const MAX_HOST_LEN: usize = 253;
@@ -220,7 +237,14 @@ impl Connection {
         }
     }
 
-    /// Resolves the address if needed and binds a [`TcpListener`] to it.
+    /// Resolves the address if needed and binds a [`TcpListener`] to it, with a queue of
+    /// `backlog` connections and `TCP_NODELAY` set to `no_delay` where the sockets it accepts
+    /// inherit the option.
+    ///
+    /// Returns the listener and the value of `TCP_NODELAY` each accepted socket still has to
+    /// be given: `None` where the listener had it before it started to listen, so that no
+    /// connection can be accepted without it, and one system call on the listener replaces
+    /// one per connection.
     ///
     /// A host name that resolves to several addresses is tried in resolution order, and the
     /// first address that can be bound wins - the same rule [`TcpListener::bind`] follows.
@@ -229,14 +253,18 @@ impl Connection {
     /// Returns an error if the address cannot be understood, cannot be resolved,
     /// or cannot be bound. An error the OS reported is passed through as it is, so
     /// [`Error::raw_os_error`] and its source survive.
-    pub(super) async fn bind(&self) -> Result<TcpListener> {
-        let listener = match &self.target {
-            Target::Addr(addr) => TcpListener::bind(addr).await,
-            Target::Named { host, port } => TcpListener::bind((host.as_ref(), *port)).await,
+    pub(super) async fn bind(
+        &self,
+        backlog: u32,
+        no_delay: bool,
+    ) -> Result<(TcpListener, Option<bool>)> {
+        let bound = match &self.target {
+            Target::Addr(addr) => bind_addr(*addr, backlog, no_delay),
+            Target::Named { host, port } => bind_named(host, *port, backlog, no_delay).await,
             Target::Invalid { input, error, .. } => return Err(invalid_addr(input, *error)),
         };
 
-        listener.map_err(|err| match err.raw_os_error() {
+        bound.map_err(|err| match err.raw_os_error() {
             // Wrapping an OS error would drop its code and its source, and the caller already
             // knows which address it asked for - hand it back untouched.
             Some(_) => err,
@@ -247,32 +275,64 @@ impl Connection {
     }
 }
 
-/// Sets `TCP_NODELAY` on `listener` where the sockets it accepts inherit the option from it,
-/// and returns the value each accepted socket still has to be given, if any.
-///
-/// Linux and Android copy the whole TCP state of the listener into the sockets it accepts,
-/// and the Apple platforms copy the `TF_NODELAY` flag, so there one system call on the
-/// listener replaces one per connection. Elsewhere, and if the listener refuses the option,
-/// the value is returned for the accept loop to set on each connection.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-pub(super) fn set_listener_no_delay(listener: &TcpListener, no_delay: bool) -> Option<bool> {
-    match socket2::SockRef::from(listener).set_tcp_nodelay(no_delay) {
-        Ok(()) => None,
-        Err(_err) => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                "failed to set TCP_NODELAY on the listener, setting it per connection: {_err:#}"
-            );
-            Some(no_delay)
+/// Binds the first address `host` resolves to that can be bound, as [`TcpListener::bind`]
+/// does, and reports the error of the last one tried if none can.
+async fn bind_named(
+    host: &str,
+    port: u16,
+    backlog: u32,
+    no_delay: bool,
+) -> Result<(TcpListener, Option<bool>)> {
+    let mut last_err = None;
+
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        match bind_addr(addr, backlog, no_delay) {
+            Ok(bound) => return Ok(bound),
+            Err(err) => last_err = Some(err),
         }
     }
+
+    Err(last_err
+        .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "could not resolve to any address")))
 }
 
-/// Returns the value of `TCP_NODELAY` each accepted socket has to be given: on this platform
-/// the sockets a listener accepts are not known to inherit it from the listener.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-pub(super) fn set_listener_no_delay(_listener: &TcpListener, no_delay: bool) -> Option<bool> {
-    Some(no_delay)
+/// Binds a listener to `addr` in the steps [`TcpListener::bind`] takes - `SO_REUSEADDR`
+/// outside Windows - with a queue of `backlog` connections and, where accepted sockets inherit
+/// it, `TCP_NODELAY` set before `listen`.
+///
+/// The option has to come first: a socket whose handshake completes before it is set on the
+/// listener does not take it, so setting it on a listener that is already listening leaves a
+/// connection that arrived in between without it.
+fn bind_addr(
+    addr: SocketAddr,
+    backlog: u32,
+    no_delay: bool,
+) -> Result<(TcpListener, Option<bool>)> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+
+    // Outside Windows, where it would let another process take over a port in use
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+
+    let per_connection = if !ACCEPTED_SOCKETS_INHERIT_NO_DELAY {
+        Some(no_delay)
+    } else if let Err(_err) = socket.set_nodelay(no_delay) {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            "failed to set TCP_NODELAY on the listener, setting it per connection: {_err:#}"
+        );
+        Some(no_delay)
+    } else {
+        None
+    };
+
+    socket.bind(addr)?;
+    // `TcpSocket::listen` caps a value over `i32::MAX`, and the kernel caps it further
+    Ok((socket.listen(backlog)?, per_connection))
 }
 
 /// Builds the error reported for an address that could not be understood.
@@ -357,50 +417,41 @@ fn is_resolvable_host(host: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Binds a listener, applies `no_delay` the way `App::run` does, and returns what the
-    /// socket it accepts reports, after the accept loop's own call if one is due.
-    async fn accepted_no_delay(no_delay: bool) -> bool {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let per_connection = set_listener_no_delay(&listener, no_delay);
+    /// Binds a listener the way `App::run` does, connects to it before anything is accepted,
+    /// and returns what the accepted socket reports, after the accept loop's own call if one
+    /// is due.
+    async fn accepted_no_delay(no_delay: bool) -> (bool, Option<bool>) {
+        let connection: Connection = "127.0.0.1:0".into();
+        let (listener, per_connection) = connection.bind(DEFAULT_BACKLOG, no_delay).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let (client, accepted) =
-            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-        let _client = client.unwrap();
-        let (stream, _) = accepted.unwrap();
+        // The handshake completes before `accept`, in the backlog of the listener
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
 
         if let Some(no_delay) = per_connection {
             stream.set_nodelay(no_delay).unwrap();
         }
-        stream.nodelay().unwrap()
+        (stream.nodelay().unwrap(), per_connection)
     }
 
     #[tokio::test]
     async fn it_gives_accepted_sockets_no_delay() {
-        assert!(accepted_no_delay(true).await);
+        assert!(accepted_no_delay(true).await.0);
     }
 
     #[tokio::test]
     async fn it_leaves_accepted_sockets_without_no_delay() {
-        assert!(!accepted_no_delay(false).await);
+        assert!(!accepted_no_delay(false).await.0);
     }
 
-    /// The point of setting the option on the listener: the accepted socket has it with no
-    /// call of its own.
+    /// The point of setting the option before `listen`: a socket accepted from the backlog
+    /// has it with no call of its own.
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[tokio::test]
     async fn it_sets_no_delay_once_on_the_listener() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-
-        assert_eq!(set_listener_no_delay(&listener, true), None);
-
-        let addr = listener.local_addr().unwrap();
-        let (client, accepted) =
-            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-        let _client = client.unwrap();
-        let (stream, _) = accepted.unwrap();
-
-        assert!(stream.nodelay().unwrap());
+        assert_eq!(accepted_no_delay(true).await, (true, None));
+        assert_eq!(accepted_no_delay(false).await, (false, None));
     }
 
     fn default_socket() -> SocketAddr {
@@ -706,7 +757,7 @@ mod tests {
     async fn it_binds_socket_address() {
         let connection: Connection = "127.0.0.1:0".into();
 
-        let listener = connection.bind().await.unwrap();
+        let (listener, _) = connection.bind(DEFAULT_BACKLOG, true).await.unwrap();
         let socket = listener.local_addr().unwrap();
 
         assert_eq!(socket.ip().to_string(), "127.0.0.1");
@@ -717,7 +768,7 @@ mod tests {
     async fn it_binds_resolved_host_name() {
         let connection: Connection = "localhost:0".into();
 
-        let listener = connection.bind().await.unwrap();
+        let (listener, _) = connection.bind(DEFAULT_BACKLOG, true).await.unwrap();
 
         assert!(
             listener.local_addr().unwrap().ip().is_loopback(),
@@ -729,7 +780,7 @@ mod tests {
     async fn it_does_not_bind_invalid_address() {
         let connection: Connection = "localhost".into();
 
-        let err = connection.bind().await.unwrap_err();
+        let err = connection.bind(DEFAULT_BACKLOG, true).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(
@@ -742,7 +793,7 @@ mod tests {
     async fn it_does_not_bind_unresolvable_host_name() {
         let connection: Connection = "volga.invalid:0".into();
 
-        let err = connection.bind().await.unwrap_err();
+        let err = connection.bind(DEFAULT_BACKLOG, true).await.unwrap_err();
 
         // A resolver error carries no OS code and does not name the host, so it is annotated;
         // a platform that reports resolution failures as OS errors keeps its own error.
@@ -758,7 +809,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let connection: Connection = format!("127.0.0.1:{port}").into();
-        let err = connection.bind().await.unwrap_err();
+        let err = connection.bind(DEFAULT_BACKLOG, true).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::AddrInUse);
         assert!(
@@ -886,7 +937,7 @@ mod tests {
         // convention rather than a guarantee - only assert once the bind succeeds.
         let connection: Connection = "::1%1:0".into();
 
-        if let Ok(listener) = connection.bind().await {
+        if let Ok((listener, _)) = connection.bind(DEFAULT_BACKLOG, true).await {
             assert!(listener.local_addr().unwrap().ip().is_loopback());
         }
     }
