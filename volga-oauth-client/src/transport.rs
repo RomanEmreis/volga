@@ -5,6 +5,14 @@
 //! timeout, a bounded manual redirect loop for `GET` (the legacy hyper
 //! client does not follow redirects) and a response body size cap. `POST`
 //! is used for token-style form submissions and never follows redirects.
+//!
+//! TLS runs on aws-lc-rs, named explicitly rather than taken from rustls's
+//! process-wide default provider: rustls picks that default only when
+//! exactly one provider is compiled in, so another crate in the build
+//! enabling `rustls/ring` would leave none, and building a connector from
+//! it panics.
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{
@@ -13,6 +21,7 @@ use http::{
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
+use hyper_rustls::ConfigBuilderExt;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -30,39 +39,29 @@ const USER_AGENT_VALUE: &str = concat!("volga-oauth-client/", env!("CARGO_PKG_VE
 
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 
+type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
 pub(crate) struct Transport {
-    client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>,
+    /// `Err` when the TLS configuration could not be built, which every
+    /// request reports as a transport error: the clients' constructors do
+    /// not fail, and aws-lc-rs supports both default protocol versions, so
+    /// it is not expected to happen
+    client: Result<HttpsClient, rustls::Error>,
     config: ClientConfig,
 }
 
 impl Transport {
     pub(crate) fn new(config: ClientConfig) -> Self {
-        let builder = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            // plain-http connections are still rejected by `check_scheme`
-            // unless the config disables HTTPS enforcement
-            .https_or_http();
-
-        // The HTTP version is negotiated via TLS ALPN from the enabled set
-        #[cfg(all(feature = "http1", feature = "http2"))]
-        let https = builder.enable_all_versions().build();
-        #[cfg(all(feature = "http1", not(feature = "http2")))]
-        let https = builder.enable_http1().build();
-        #[cfg(all(feature = "http2", not(feature = "http1")))]
-        let https = builder.enable_http2().build();
-
-        let client = Client::builder(TokioExecutor::new());
-        // Plaintext connections have no ALPN; in the HTTP/2-only build the
-        // client must use prior knowledge (RFC 9113 Section 3.3) instead of
-        // silently requiring TLS
-        #[cfg(all(feature = "http2", not(feature = "http1")))]
-        let client = {
-            let mut client = client;
-            client.http2_only(true);
-            client
-        };
-        let client = client.build(https);
+        let client = tls_config().map(build_client);
         Self { client, config }
+    }
+
+    /// The client requests go through, or the error that kept it from
+    /// being built
+    fn client(&self) -> Result<&HttpsClient, ClientError> {
+        self.client
+            .as_ref()
+            .map_err(|err| ClientError::transport(err.clone()))
     }
 
     /// Fetches `url` with `GET` and parses the response body as JSON,
@@ -130,7 +129,7 @@ impl Transport {
                 .map_err(ClientError::transport)?;
 
             let res = self
-                .client
+                .client()?
                 .request(req)
                 .await
                 .map_err(ClientError::transport)?;
@@ -192,7 +191,7 @@ impl Transport {
             .map_err(ClientError::transport)?;
 
         let res = self
-            .client
+            .client()?
             .request(req)
             .await
             .map_err(ClientError::transport)?;
@@ -229,6 +228,48 @@ impl Transport {
             format!("request timed out after {:?}", self.config.timeout()),
         ))
     }
+}
+
+/// The TLS configuration of every connection: aws-lc-rs, the protocol
+/// versions rustls considers safe and the Mozilla roots
+///
+/// `ClientConfig::builder` would take the process-wide default provider
+/// instead, which rustls picks only when exactly one provider is compiled
+/// in (#274).
+fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_webpki_roots()
+        .with_no_client_auth())
+}
+
+fn build_client(tls: rustls::ClientConfig) -> HttpsClient {
+    let builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        // plain-http connections are still rejected by `check_scheme`
+        // unless the config disables HTTPS enforcement
+        .https_or_http();
+
+    // The HTTP version is negotiated via TLS ALPN from the enabled set
+    #[cfg(all(feature = "http1", feature = "http2"))]
+    let https = builder.enable_all_versions().build();
+    #[cfg(all(feature = "http1", not(feature = "http2")))]
+    let https = builder.enable_http1().build();
+    #[cfg(all(feature = "http2", not(feature = "http1")))]
+    let https = builder.enable_http2().build();
+
+    let client = Client::builder(TokioExecutor::new());
+    // Plaintext connections have no ALPN; in the HTTP/2-only build the
+    // client must use prior knowledge (RFC 9113 Section 3.3) instead of
+    // silently requiring TLS
+    #[cfg(all(feature = "http2", not(feature = "http1")))]
+    let client = {
+        let mut client = client;
+        client.http2_only(true);
+        client
+    };
+    client.build(https)
 }
 
 impl std::fmt::Debug for Transport {
@@ -436,6 +477,33 @@ mod tests {
             resolve_redirect(&current, "x/y"),
             Err(ClientError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn it_does_not_take_the_process_default_crypto_provider() {
+        use rustls::crypto::{CryptoProvider, aws_lc_rs};
+
+        fn suites(provider: &CryptoProvider) -> Vec<rustls::CipherSuite> {
+            provider.cipher_suites.iter().map(|s| s.suite()).collect()
+        }
+
+        // a process default that differs from aws-lc-rs's own provider:
+        // a connector taking the default, as `ClientConfig::builder` does,
+        // would end up with this one. Nothing else in this test binary
+        // installs a default, since the transport no longer reads it
+        let mut narrowed = aws_lc_rs::default_provider();
+        narrowed.cipher_suites.truncate(1);
+        let _ = narrowed.install_default();
+        let default = CryptoProvider::get_default().expect("a process default is installed");
+
+        let config = tls_config().unwrap();
+        let expected = suites(&aws_lc_rs::default_provider());
+        assert_eq!(suites(config.crypto_provider()), expected);
+        assert_ne!(suites(default), expected);
+
+        // and the transport built on it serves requests rather than
+        // reporting a TLS setup error
+        assert!(Transport::new(ClientConfig::new()).client().is_ok());
     }
 
     #[test]

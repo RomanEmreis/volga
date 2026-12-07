@@ -128,4 +128,6 @@ async fn bound_token(metadata: &AuthorizationServerMetadata) -> Result<(), Clien
 
 At least one of `http1` / `http2` must be enabled.
 
+TLS runs on rustls with the aws-lc-rs provider, named explicitly rather than taken from the process-wide default, so a build in which another crate enables rustls's `ring` provider as well needs no `CryptoProvider::install_default`.
+
 `private-key-jwt` and `dpop` are off by default: they are the only parts of this crate that need a JWS signing backend (`jsonwebtoken` on `aws-lc-rs`). Everything else - every grant, `client_secret_basic`, `client_secret_post` and public clients - works without them. They are independent of each other: a `private_key_jwt` credential says who asked for a token, a DPoP proof says who holds it, and a request may carry both.

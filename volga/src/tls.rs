@@ -28,6 +28,7 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         RootCertStore, ServerConfig,
+        crypto::aws_lc_rs,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
         server::WebPkiClientVerifier,
     },
@@ -561,22 +562,34 @@ impl TlsConfig {
         let certs = Self::load_cert_file(&self.cert)?;
         let key = Self::load_key_file(&self.key)?;
 
+        // aws-lc-rs is named rather than taken from the process-wide default
+        // provider, which rustls picks only when exactly one provider is
+        // compiled in: another crate enabling `rustls/ring` would leave none
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(Error::from)?;
+
         let builder = match self.client_auth {
-            ClientAuth::None => ServerConfig::builder().with_no_client_auth(),
+            ClientAuth::None => builder.with_no_client_auth(),
             ClientAuth::Optional(trust_anchor) => {
-                let verifier =
-                    WebPkiClientVerifier::builder(Self::read_trust_anchor(trust_anchor)?.into())
-                        .allow_unauthenticated()
-                        .build()
-                        .map_err(Error::from)?;
-                ServerConfig::builder().with_client_cert_verifier(verifier)
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    Self::read_trust_anchor(trust_anchor)?.into(),
+                    provider,
+                )
+                .allow_unauthenticated()
+                .build()
+                .map_err(Error::from)?;
+                builder.with_client_cert_verifier(verifier)
             }
             ClientAuth::Required(trust_anchor) => {
-                let verifier =
-                    WebPkiClientVerifier::builder(Self::read_trust_anchor(trust_anchor)?.into())
-                        .build()
-                        .map_err(Error::from)?;
-                ServerConfig::builder().with_client_cert_verifier(verifier)
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    Self::read_trust_anchor(trust_anchor)?.into(),
+                    provider,
+                )
+                .build()
+                .map_err(Error::from)?;
+                builder.with_client_cert_verifier(verifier)
             }
         };
 
@@ -891,6 +904,39 @@ mod tests {
 
         assert!(!tls_config.https_redirection_config.enabled);
         assert_eq!(tls_config.https_redirection_config.http_port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn it_does_not_take_the_process_default_crypto_provider() {
+        use tokio_rustls::rustls::{
+            CipherSuite,
+            crypto::{CryptoProvider, aws_lc_rs},
+        };
+
+        fn suites(provider: &CryptoProvider) -> Vec<CipherSuite> {
+            provider.cipher_suites.iter().map(|s| s.suite()).collect()
+        }
+
+        // a process default that differs from aws-lc-rs's own provider:
+        // a config taking the default, as `ServerConfig::builder` does,
+        // would end up with this one. Nothing else in this test binary
+        // installs a default, since the server no longer reads it
+        let mut narrowed = aws_lc_rs::default_provider();
+        narrowed.cipher_suites.truncate(1);
+        let _ = narrowed.install_default();
+        let default = CryptoProvider::get_default().expect("a process default is installed");
+        let expected = suites(&aws_lc_rs::default_provider());
+        assert_ne!(suites(default), expected);
+
+        let tls = || TlsConfig::from_pem_files("tests/tls/server.pem", "tests/tls/server.key");
+        for config in [
+            tls(),
+            tls().with_optional_client_auth("tests/tls/ca.pem"),
+            tls().with_required_client_auth("tests/tls/ca.pem"),
+        ] {
+            let config = config.build().unwrap();
+            assert_eq!(suites(config.crypto_provider()), expected);
+        }
     }
 
     #[test]

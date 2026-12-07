@@ -32,6 +32,11 @@
 //! All of them share the transport policy of [`ClientConfig`] and the
 //! error model of [`ClientError`].
 //!
+//! TLS runs on rustls with the aws-lc-rs provider, named explicitly: the
+//! process-wide default provider is not read, so a build that compiles in
+//! `ring` as well, through another crate, needs no
+//! `CryptoProvider::install_default`.
+//!
 //! # Feature flags
 //!
 //! `http1` (default) and `http2` select the HTTP version; at least one is
