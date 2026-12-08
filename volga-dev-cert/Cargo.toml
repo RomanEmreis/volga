@@ -14,7 +14,9 @@ categories.workspace = true
 keywords = ["volga", "server", "https", "tls"]
 
 [dependencies]
-rcgen = "0.14.10"
+# aws-lc-rs, the provider of volga's `tls`, rather than the default ring, so
+# that a build with `dev-cert` compiles one crypto library
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [dev-dependencies]
 serial_test = "3.5.0"
