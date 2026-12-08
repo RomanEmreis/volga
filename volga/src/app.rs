@@ -236,7 +236,7 @@ pub struct App {
 
     /// How long a client has to send the head of a request, and to complete a TLS handshake.
     ///
-    /// Default: no timeout
+    /// Default: 30 seconds
     #[cfg(any(feature = "http1", feature = "tls"))]
     header_read_timeout: Limit<Duration>,
 
@@ -706,17 +706,15 @@ impl App {
     /// steps has the whole timeout. Past its preface an HTTP/2 connection is not timed: its
     /// requests are frames on a connection that has already been set up.
     ///
-    /// It is off by default, since the timer has a price on every request: hyper makes a new
-    /// one for each request head and registers it with the timer wheel of the runtime, which
-    /// every worker locks. That halved the throughput of a plain-text HTTP/1 benchmark at
-    /// about a million requests a second (hyper 1.12, tokio 1.54); a server that does more
-    /// work per request loses a smaller share. A server behind a proxy that bounds slow
-    /// clients itself does not need it.
+    /// hyper keeps one timer per connection and resets it for each request head, so the
+    /// timeout costs next to nothing per request. A server behind a proxy that bounds slow
+    /// clients itself, or one whose clients keep idle connections open for longer, can turn it
+    /// off with `Limit::Unlimited`.
     ///
     /// Available with the `http1` or the `tls` feature. A server built with `http2` and
     /// `tls` but without `http1` applies it to the TLS handshake and the HTTP/2 preface.
     ///
-    /// - `Limit::Default` - no timeout.
+    /// - `Limit::Default` - 30 seconds.
     /// - `Limit::Limited(timeout)` - the given timeout. **Panics** if it is zero, which would
     ///   close every connection whose head has not arrived with the first read.
     /// - `Limit::Unlimited` - no timeout.
