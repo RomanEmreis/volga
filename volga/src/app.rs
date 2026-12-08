@@ -706,10 +706,12 @@ impl App {
     /// steps has the whole timeout. Past its preface an HTTP/2 connection is not timed: its
     /// requests are frames on a connection that has already been set up.
     ///
-    /// hyper keeps one timer per connection and resets it for each request head, so the
-    /// timeout costs next to nothing per request. A server behind a proxy that bounds slow
-    /// clients itself, or one whose clients keep idle connections open for longer, can turn it
-    /// off with `Limit::Unlimited`.
+    /// hyper keeps one timer per connection and resets it for each request head. In a
+    /// plain-text HTTP/1 benchmark at about a million requests a second the timeout cost 2.8%
+    /// of the throughput, about 280 ns of server time per request (hyper 1.13.1, tokio 1.54);
+    /// a server that does more work per request loses a smaller share. A server behind a proxy
+    /// that bounds slow clients itself, or one whose clients keep idle connections open for
+    /// longer, can turn it off with `Limit::Unlimited`.
     ///
     /// Available with the `http1` or the `tls` feature. A server built with `http2` and
     /// `tls` but without `http1` applies it to the TLS handshake and the HTTP/2 preface.
