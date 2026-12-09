@@ -1178,9 +1178,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3233,7 +3233,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volga"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -3284,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "volga-dev-cert"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "rcgen",
  "serial_test",
@@ -3292,14 +3292,14 @@ dependencies = [
 
 [[package]]
 name = "volga-di"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "volga-macros"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "volga-oauth-client"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3330,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "volga-oauth-core"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "http",
  "serde",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "volga-open-api"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "http",
  "mime",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "volga-rate-limiter"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "dashmap",
 ]
