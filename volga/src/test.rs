@@ -23,7 +23,9 @@
 //! # Design
 //!
 //! - Each [`TestServer`] instance binds to a randomly assigned free port.
-//! - The server is started in the background and shut down gracefully.
+//! - The server is started in the background. [`TestServer::shutdown`] stops it at once,
+//!   without waiting for the connections already open; [`TestServer::graceful_shutdown`] goes
+//!   through the app's own graceful shutdown, which lets the requests in flight finish.
 //! - No global state is shared between tests.
 //!
 //! # Feature flag

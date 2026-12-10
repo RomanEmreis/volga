@@ -3,9 +3,11 @@
 use crate::App;
 use std::{
     fmt::{Debug, Formatter},
+    io,
     net::TcpListener,
 };
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 #[cfg(feature = "ws")]
 use {
     super::ws::TestWebSocket,
@@ -59,16 +61,18 @@ impl Default for TestServerBuilder {
 /// randomly assigned local port, and provides utilities for interacting
 /// with it using an HTTP client.
 ///
-/// The server is shut down gracefully when:
-/// - [`shutdown`](Self::shutdown) is called explicitly, or
-/// - the `TestServer` instance is dropped.
+/// The server stops when:
+/// - [`shutdown`](Self::shutdown) is called or the `TestServer` is dropped: at once, without
+///   waiting for the connections already open, or
+/// - [`graceful_shutdown`](Self::graceful_shutdown) is called: through the app's own graceful
+///   shutdown, which lets the requests in flight finish.
 ///
 /// # Lifecycle
 ///
 /// - A `TestServer` is created using [`TestServer::builder`] or
 ///   [`TestServer::spawn`].
 /// - The server runs concurrently with the test.
-/// - Shutdown is cooperative and bounded by a timeout.
+/// - `shutdown` stops it at once; `graceful_shutdown` waits for its shutdown to complete.
 ///
 /// # Notes
 ///
@@ -105,8 +109,12 @@ pub struct TestServer {
     /// Represents a randomly assigned free port that the test server is bound to.
     pub port: u16,
     is_https: bool,
+    /// Drops the server's `run` when it sends or goes away: what `shutdown` and `Drop` do
     shutdown_tx: Option<oneshot::Sender<()>>,
-    server_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Starts the app's own graceful shutdown when cancelled: what `graceful_shutdown` does
+    graceful_shutdown: CancellationToken,
+    /// Yields what `run` returned, or `None` when `run` was dropped
+    server_handle: Option<tokio::task::JoinHandle<Option<io::Result<()>>>>,
 }
 
 impl TestServerBuilder {
@@ -172,6 +180,8 @@ impl TestServerBuilder {
             .port();
 
         let (tx, rx) = oneshot::channel();
+        let graceful_shutdown = CancellationToken::new();
+        let shutdown_trigger = graceful_shutdown.clone();
 
         let app_config = self.app_config;
         let routes = self.routes;
@@ -183,13 +193,18 @@ impl TestServerBuilder {
                 app = config(app);
             }
 
+            // A trigger adds to the ones the test set and cancels whichever handle the app has
+            // when it runs, so it leaves `shutdown_on` and `with_shutdown_signal` of the test's
+            // own working. A token dropped without being cancelled triggers nothing
+            let mut app = app.shutdown_on(shutdown_trigger.cancelled_owned());
+
             for route in routes {
                 route(&mut app);
             }
 
             tokio::select! {
-                _ = app.run_with_std_listener(listener) => {},
-                _ = rx => {}
+                result = app.run_with_std_listener(listener) => Some(result),
+                _ = rx => None,
             }
         });
 
@@ -197,6 +212,7 @@ impl TestServerBuilder {
             port,
             is_https: self.is_https,
             shutdown_tx: Some(tx),
+            graceful_shutdown,
             server_handle: Some(server_handle),
         }
     }
@@ -287,14 +303,17 @@ impl TestServer {
         }
     }
 
-    /// Gracefully shuts down the test server.
+    /// Stops the test server at once, without the app's graceful shutdown.
     ///
-    /// This method signals the server to stop accepting new connections
-    /// and waits for the background task to complete, up to a fixed timeout.
+    /// The server's `run` future is dropped, which closes the listener. The connections already
+    /// open are neither waited for nor closed: they keep running, as tasks of their own, until
+    /// the client closes them or the test's runtime ends. That is enough to clean up after a
+    /// test, and takes no time.
     ///
-    /// Calling this method is optional; the server will also shut down
-    /// automatically when dropped. However, calling it explicitly is
-    /// recommended for deterministic test behavior.
+    /// To test the shutdown itself - requests in flight finishing, connections closing, the
+    /// shutdown timeout - use [`graceful_shutdown`](Self::graceful_shutdown).
+    ///
+    /// Calling this method is optional: dropping the `TestServer` does the same.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -302,6 +321,76 @@ impl TestServer {
 
         if let Some(handle) = self.server_handle.take() {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle).await;
+        }
+    }
+
+    /// Shuts the test server down through the app's own graceful shutdown, and returns once
+    /// the server's `run` has returned, with what it returned.
+    ///
+    /// It is the shutdown a [`ShutdownHandle`](crate::ShutdownHandle) starts: the server stops
+    /// accepting connections, lets the requests in flight finish and closes the connections as
+    /// they go idle. Those still busy when the shutdown timeout runs out
+    /// ([`App::with_shutdown_timeout`], 10 seconds by default) are closed.
+    ///
+    /// It waits as long as the shutdown takes, with no timeout of its own, which would hide a
+    /// shutdown that hangs. A test that leaves work running - a handler that never answers, a
+    /// WebSocket it does not close - should set a short shutdown timeout in
+    /// [`configure`](TestServerBuilder::configure). A WebSocket over HTTP/2 is a stream of its
+    /// connection, so it holds the shutdown until it closes; one over HTTP/1 has taken its
+    /// connection over and does not.
+    ///
+    /// # Errors
+    ///
+    /// The error `run` returned, such as an app that refused to start because a handler takes
+    /// a `Dc<T>` nobody registered; or one saying the server's task was cancelled, which the
+    /// runtime does when it shuts down.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the panic of the server's task, if it panicked.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga::test::TestServer;
+    ///
+    /// #[tokio::test]
+    /// async fn example() {
+    ///     let server = TestServer::builder()
+    ///         .configure(|app| app.with_shutdown_timeout(Duration::from_secs(1)))
+    ///         .setup(|app| {
+    ///             app.map_get("/slow", || async {
+    ///                 tokio::time::sleep(Duration::from_millis(100)).await;
+    ///                 "done"
+    ///             });
+    ///         })
+    ///         .build()
+    ///         .await;
+    ///
+    ///     let request = tokio::spawn(server.client().get(server.url("/slow")).send());
+    ///     tokio::time::sleep(Duration::from_millis(20)).await;
+    ///
+    ///     server.graceful_shutdown().await.unwrap();
+    ///     let response = request.await.unwrap().unwrap();
+    ///     assert_eq!(response.text().await.unwrap(), "done");
+    /// }
+    /// ```
+    pub async fn graceful_shutdown(mut self) -> io::Result<()> {
+        // Held rather than sent, and dropped only once `run` has returned: the server's task
+        // drops `run` when it sends or goes away, and `Drop` would send it
+        let _abort = self.shutdown_tx.take();
+        self.graceful_shutdown.cancel();
+
+        let Some(handle) = self.server_handle.take() else {
+            return Ok(());
+        };
+        match handle.await {
+            Ok(Some(result)) => result,
+            // Only `shutdown_tx` drops `run`, and it is held above
+            Ok(None) => Ok(()),
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(io::Error::other(err)),
         }
     }
 
@@ -399,6 +488,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn it_starts_server_and_shuts_down_gracefully() {
+        let server = TestServer::builder().build().await;
+        server
+            .graceful_shutdown()
+            .await
+            .expect("run returned an error");
+    }
+
+    #[tokio::test]
     async fn it_binds_server_to_free_port() {
         let server = TestServer::builder().build().await;
         let resp = server.client().get(server.url("/")).send().await.unwrap();
@@ -407,7 +505,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn it_drops_server_gracefully() {
+    async fn it_stops_server_on_drop() {
         {
             let _server = TestServer::builder().build().await;
         } // drop here

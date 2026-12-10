@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# Unreleased
+
+## Added
+* `TestServer::graceful_shutdown` shuts a test server down through the app's own graceful shutdown, the one a `ShutdownHandle` starts, and returns once `run` has returned, with what it returned: the requests in flight finish, the connections close as they go idle, and those still busy when the shutdown timeout runs out are closed. It waits with no timeout of its own, so a shutdown that hangs shows as a test that hangs. `TestServer::shutdown` is unchanged: it drops the server's future, which closes the listener but leaves the connections already open running until their clients close them. Its documentation, and that of `TestServer` and the `test` module, said it shut the server down gracefully; they now say what it does.
+
 # 0.16.0
 
 ## Added
