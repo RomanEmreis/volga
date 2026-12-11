@@ -1,8 +1,10 @@
-use super::Server;
+use super::{
+    Server,
+    local_streams::{self, StreamExecutor},
+};
 use crate::app::{AppEnv, scope::Scope};
 use crate::limits::{Http2Limits, Limit};
 use hyper::rt::{Read, Write};
-use hyper_util::rt::TokioExecutor;
 #[cfg(feature = "http1")]
 use hyper_util::rt::TokioTimer;
 use hyper_util::server::graceful::Watcher;
@@ -22,10 +24,11 @@ impl<I: Send + Read + Write + Unpin + 'static> Server<I> {
     #[inline]
     pub(super) async fn serve_core(self, scope: Scope, env: Arc<AppEnv>, watcher: Watcher) {
         let scoped_cancellation_token = scope.connection_token();
+        let max_local_streams = env.http2_limits.local_streams();
 
         #[cfg(any(feature = "ws", feature = "http1"))]
         {
-            let mut connection_builder = Builder::new(TokioExecutor::new());
+            let mut connection_builder = Builder::new(StreamExecutor::new(max_local_streams));
 
             #[cfg(feature = "http1")]
             {
@@ -57,15 +60,23 @@ impl<I: Send + Read + Write + Unpin + 'static> Server<I> {
 
             drop(env);
 
-            if let Err(_err) = connection.await {
-                #[cfg(feature = "tracing")]
-                super::log_connection_error(&*_err);
-                scoped_cancellation_token.cancel();
-            }
+            local_streams::serve(
+                connection,
+                max_local_streams,
+                super::TELLS_PROTOCOL,
+                |result| {
+                    if let Err(_err) = result {
+                        #[cfg(feature = "tracing")]
+                        super::log_connection_error(&*_err);
+                        scoped_cancellation_token.cancel();
+                    }
+                },
+            )
+            .await;
         }
         #[cfg(not(any(feature = "ws", feature = "http1")))]
         {
-            let mut connection_builder = Builder::new(TokioExecutor::new());
+            let mut connection_builder = Builder::new(StreamExecutor::new(max_local_streams));
             if let Limit::Limited(max_header_size) = env.max_header_size {
                 connection_builder.max_header_list_size(max_header_size as u32);
             }
@@ -77,11 +88,19 @@ impl<I: Send + Read + Write + Unpin + 'static> Server<I> {
 
             drop(env);
 
-            if let Err(_err) = connection.await {
-                #[cfg(feature = "tracing")]
-                super::log_connection_error(&_err);
-                scoped_cancellation_token.cancel();
-            }
+            local_streams::serve(
+                connection,
+                max_local_streams,
+                super::TELLS_PROTOCOL,
+                |result| {
+                    if let Err(_err) = result {
+                        #[cfg(feature = "tracing")]
+                        super::log_connection_error(&_err);
+                        scoped_cancellation_token.cancel();
+                    }
+                },
+            )
+            .await;
         }
     }
 }
