@@ -1201,7 +1201,11 @@ async fn it_emits_weak_tags_from_either_source() {
     server.shutdown().await;
 }
 
-const APP_CSS: &str = "body { color: rebeccapurple; }\n";
+/// What `tests/static/assets/app.css` holds, read from disk: a checkout may have rewritten
+/// its line endings, as `core.autocrlf` does on Windows.
+fn app_css() -> String {
+    std::fs::read_to_string("tests/static/assets/app.css").unwrap()
+}
 
 #[derive(Deserialize)]
 struct Tenant {
@@ -1238,7 +1242,7 @@ async fn it_serves_the_same_files_for_every_value_of_a_prefix_parameter() {
         let response = server.client().get(server.url(path)).send().await.unwrap();
 
         assert!(response.status().is_success(), "{path}");
-        assert_eq!(response.text().await.unwrap(), APP_CSS, "{path}");
+        assert_eq!(response.text().await.unwrap(), app_css(), "{path}");
     }
 
     let index = server
@@ -1284,7 +1288,7 @@ async fn it_serves_files_under_literal_segments_around_a_prefix_parameter() {
         .unwrap();
 
     assert!(response.status().is_success());
-    assert_eq!(response.text().await.unwrap(), APP_CSS);
+    assert_eq!(response.text().await.unwrap(), app_css());
 
     for path in ["/u/acme/static/assets/app.css", "/t/acme/assets/app.css"] {
         let response = server.client().get(server.url(path)).send().await.unwrap();
@@ -1321,7 +1325,7 @@ async fn it_binds_the_prefix_parameter_for_the_group_middleware_around_a_file() 
         .unwrap();
 
     assert!(allowed.status().is_success());
-    assert_eq!(allowed.text().await.unwrap(), APP_CSS);
+    assert_eq!(allowed.text().await.unwrap(), app_css());
 
     let denied = server
         .client()
