@@ -25,6 +25,45 @@
 //!
 //! A request nothing under the content root answers goes on to routing.
 //!
+//! # A prefix with a route parameter
+//!
+//! A group whose prefix carries a route parameter, `app.group("/{tenant}", ..)`, serves the
+//! files under it the way it maps its routes: the parameter matches any one segment, and the
+//! same content serves every value of it. `/acme/app.css` and `/other/app.css` both answer
+//! with `app.css` under the content root, `/acme` with the index file, and the fallback file
+//! is the same shell for every tenant. The value names no directory, so a request cannot
+//! reach anything under the content root through it that it could not reach without it.
+//!
+//! The group's middleware reads the value around a file as it reads it around a route -
+//! through `NamedPath<T>`, `Path<T>` and the other path extractors - so a `filter` or an
+//! `authorize` of the group decides which tenants get the files. Around a file and around the
+//! fallback file alike, the path parameters are those of the mount's prefix and no others: a
+//! route the router matched for the same path is not what answers a file, and the catch-all
+//! the shell is mapped with is the router's own, hidden as the tail of a group's
+//! [fallback](RouteGroup::map_fallback) is. So a `Path<String>` reads the tenant around a
+//! file, a deep link and the mount point.
+//!
+//! Two consequences are worth knowing before mounting under one:
+//!
+//! * **At the top level, a parameter claims almost every path.** `app.group("/{tenant}", ..)`
+//!   matches any request with at least one segment, and a file answers before a route does,
+//!   so `/api/assets/app.css` is served `assets/app.css` as much as `/acme/assets/app.css`
+//!   is, and any one-segment `GET` is served the index file ahead of a route mapped at
+//!   `/{id}`. With a fallback file set, every `GET` that no route claims, except `/`, is answered
+//!   with the shell. A `filter` of the group that accepts only the tenants the application
+//!   knows keeps the files and the shell to them; a literal segment in front of the
+//!   parameter, `/t/{tenant}`, keeps them to a part of the URL space.
+//! * **The URLs a page asks its assets by have to carry the tenant.** A build that writes
+//!   them from the root, `/assets/app.css`, asks for `app.css` under the tenant `assets`,
+//!   which is a `404`. Relative URLs carry the tenant only from a page addressed with a
+//!   trailing slash: from `/acme/` the URL `assets/app.css` is `/acme/assets/app.css`, from
+//!   `/acme` it is `/assets/app.css`. Build the assets with a relative base and link to
+//!   `/acme/`, or serve the assets under a literal prefix of their own - a group at
+//!   `/static` - and let the mount under `/{tenant}` answer with the shell.
+//!
+//! A catch-all in the prefix, `/files/{*rest}`, reads the rest of the path and leaves nothing
+//! under it to name a file by, so a mount under one is refused with a warning.
+//!
 //! # The fallback file
 //!
 //! A single-page application renders its client-side routes from one shell, so a navigation
@@ -93,7 +132,8 @@ use crate::{
         endpoints::{
             handlers::{Func, RouteHandler},
             route::{
-                Layer, RoutePipeline, check_literal, is_dynamic_segment, join_path, split_path,
+                Layer, PathArgs, RoutePipeline, check_literal, is_catch_all_segment,
+                is_dynamic_segment, join_path, param_count, split_path,
             },
         },
     },
@@ -117,7 +157,7 @@ mod etag;
 mod file_listing;
 pub(crate) mod path;
 
-use path::{Target, resolve};
+use path::{Target, bind, resolve};
 
 const ACCESS_DENIED_MESSAGE: &str = "Access is denied.";
 
@@ -137,7 +177,11 @@ const SHELL_TAIL: &str = "{*path}";
 pub(crate) struct StaticMount {
     /// The prefix this mount answers under, without a trailing slash. Empty for a mount
     /// that answers the whole application.
-    prefix: Box<str>,
+    prefix: Arc<str>,
+
+    /// Whether the prefix carries a route parameter, `/{tenant}`, whose value a file served
+    /// under it binds - see [`StaticMount::call`].
+    parameterized: bool,
 
     /// The pipeline that answers with the file, headed by the middleware of the scope this
     /// mount belongs to.
@@ -164,6 +208,11 @@ impl Middleware for StaticMount {
             None
         };
 
+        // What the prefix's parameters bind is read only for a file that is served, so the
+        // prefix goes along with a request under it - and only when there is something in
+        // it to read.
+        let parameters = (self.parameterized && target.is_some()).then(|| Arc::clone(&self.prefix));
+
         let pipeline = self.pipeline.clone();
 
         async move {
@@ -183,6 +232,19 @@ impl Middleware for StaticMount {
                 return next(ctx).await;
             };
 
+            // The group's middleware wraps this file as it wraps the group's routes, and reads
+            // the parameters its prefix declares the way it reads them for a route: `{tenant}`
+            // is bound to what the request wrote there. Whatever the router bound for a route
+            // that is not answering - the fallback file's catch-all, a route of the group -
+            // does not describe a file, so it is replaced rather than added to.
+            let args = match parameters {
+                Some(prefix) => bind(ctx.request().uri().path(), &prefix),
+                None => PathArgs::new(),
+            };
+            if let Some(scope) = ctx.request_mut().scope_mut() {
+                scope.params = args;
+            }
+
             // The pipeline is composed once, at startup, and is type-erased - so what this
             // request resolved to reaches its last layer the way everything else a handler
             // needs reaches one.
@@ -190,6 +252,25 @@ impl Middleware for StaticMount {
             pipeline.call(ctx).await
         }
     }
+}
+
+/// Spells a mount's prefix the way it is told apart from another: every route parameter as
+/// `{}`, since the router matches one by the position it sits at rather than by its name.
+#[inline]
+fn mount_key(prefix: &str) -> String {
+    split_path(prefix)
+        .map(|segment| {
+            if is_dynamic_segment(segment) {
+                "{}"
+            } else {
+                segment
+            }
+        })
+        .fold(String::with_capacity(prefix.len()), |mut key, segment| {
+            key.push('/');
+            key.push_str(segment);
+            key
+        })
 }
 
 /// Spells a mount's prefix for a message to a human, where the empty prefix of an
@@ -228,9 +309,11 @@ impl StaticMount {
         // than against. What is left of `app.group("/", ..)` is the empty prefix: the whole
         // application, which is what that group is.
         let prefix = join_path(prefix, "");
+        let parameterized = split_path(&prefix).any(is_dynamic_segment);
 
         Self {
             prefix: prefix.trim_end_matches('/').into(),
+            parameterized,
             pipeline: RoutePipeline::ending_in(serve_layer()),
             shell: None,
         }
@@ -258,10 +341,12 @@ impl StaticMount {
     /// route of the fallback file when the mount serves one.
     ///
     /// A mount that could never answer is reported and left out, fallback file and all: a
-    /// prefix that carries a route parameter, and a prefix another mount already answers. A
-    /// second mount on one prefix would answer nothing the first did not, and the middleware
-    /// it carries would never run, so registering it would only cost every request a second
-    /// look at the filesystem while looking like a second policy applies.
+    /// prefix that carries a catch-all parameter, and a prefix another mount already answers.
+    /// A second mount on one prefix would answer nothing the first did not, and the
+    /// middleware it carries would never run, so registering it would only cost every
+    /// request a second look at the filesystem while looking like a second policy applies.
+    /// A parameter is matched by the position it sits at, so `/{tenant}` and `/{org}` are
+    /// one prefix.
     ///
     /// # Panics
     /// if a literal segment of the prefix carries a percent-escape, as a route under that
@@ -273,21 +358,21 @@ impl StaticMount {
             .filter(|segment| !is_dynamic_segment(segment))
             .for_each(|segment| check_literal(&self.prefix, segment));
 
-        // A mount is matched against the request target as it is written. A route parameter
-        // is matched by the router, which knows nothing about this mount, and there is one
-        // content root either way - so there is nothing for `/{tenant}` to answer under.
-        if split_path(&self.prefix).any(is_dynamic_segment) {
+        // A catch-all reads the rest of the path, so a prefix that carries one leaves nothing
+        // under it for a file to be named by - and the fallback file's own catch-all could
+        // not be mapped after it.
+        if split_path(&self.prefix).any(is_catch_all_segment) {
             warn(&format!(
-                "Static files are not served under '{}': a mount answers a literal path \
-                 prefix, and this one carries a route parameter. Mount them under a literal \
-                 prefix instead.",
+                "Static files are not served under '{}': a catch-all parameter reads the rest \
+                 of the path, so nothing is left under it to name a file. Mount them under a \
+                 prefix that ends before it.",
                 mount_name(&self.prefix)
             ));
 
             return;
         }
 
-        if !app.pipeline.claim_static_mount(&self.prefix) {
+        if !app.pipeline.claim_static_mount(&mount_key(&self.prefix)) {
             warn(&format!(
                 "Static files are already served under '{}'; this registration does nothing. \
                  Remove it, or move what it carries to the one that answers.",
@@ -296,7 +381,9 @@ impl StaticMount {
             return;
         }
 
-        if let Some(shell) = self.shell.take() {
+        if let Some(mut shell) = self.shell.take() {
+            // Outermost, ahead of the middleware of every group around the mount
+            shell.prepend(&[hide_shell_tail(param_count(&self.prefix))]);
             map_shell(app, &self.prefix, shell);
         }
 
@@ -311,6 +398,27 @@ impl StaticMount {
 fn shell() -> RoutePipeline {
     let handler: RouteHandler = Func::new(fallback);
     Layer::Handler(handler).into()
+}
+
+/// The layer at the head of the fallback file's pipeline that drops the binding of
+/// [`SHELL_TAIL`], so the middleware around the shell sees the `prefix_params` parameters of
+/// the mount's prefix and nothing else.
+///
+/// The catch-all is the router's own, not one the application wrote, so it is hidden the
+/// way the tail of a group's fallback is: the group's middleware reads `{tenant}` with a
+/// `Path<String>` around the shell as it does around a file. It is the last thing a lookup
+/// binds, and the shell is the only one bound at its position, so it is the last argument;
+/// at the mount point itself nothing is bound past the prefix and nothing is dropped. A
+/// layer of this pipeline rather than a flag the router reads, so no other route pays for it.
+fn hide_shell_tail(prefix_params: usize) -> MiddlewareFn {
+    Arc::new(move |mut ctx: HttpContext, next: NextFn| {
+        if let Some(scope) = ctx.request_mut().scope_mut()
+            && scope.params.len() > prefix_params
+        {
+            scope.params.pop();
+        }
+        next(ctx)
+    })
 }
 
 /// Maps the route that answers a `GET` or a `HEAD` under `prefix` with the fallback file: the
@@ -594,6 +702,9 @@ impl RouteGroup<'_> {
     /// means. The group's own middleware wraps the files this mount serves, as it wraps the
     /// routes the group registered.
     ///
+    /// A route parameter in the prefix matches any value, and every value is served the same
+    /// files: see [the module documentation](crate::fs::static_files#a-prefix-with-a-route-parameter).
+    ///
     /// > **Note:** a group's CORS policy is bound to the routes the group mapped, and a file
     /// > is served without going through one - so the policy that reaches these files is the
     /// > application's, configured with [`App::with_cors`](crate::App::with_cors). The same
@@ -759,8 +870,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        Serving, StaticMount, caching_for, fallback, is_retrieval, probe, resolve, respond,
-        respond_with_file_impl, respond_with_folder_impl, sanitize_path,
+        Serving, StaticMount, caching_for, fallback, is_retrieval, mount_key, probe, resolve,
+        respond, respond_with_file_impl, respond_with_folder_impl, sanitize_path,
     };
     use crate::app::HostEnv;
     use crate::headers::{
@@ -1279,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn it_does_not_register_a_mount_under_a_parameterized_prefix() {
+    fn it_registers_a_mount_under_a_parameterized_prefix() {
         let mut app = App::new();
         app.group("/{tenant}", |g| {
             g.use_static_assets();
@@ -1290,7 +1401,42 @@ mod tests {
             });
         });
 
+        assert_eq!(registered(&mut app), 2);
+    }
+
+    /// A parameter is matched by its position, so two names for it are one prefix
+    #[test]
+    fn it_registers_one_mount_per_parameter_position() {
+        let mut app = App::new();
+        app.group("/{tenant}", |g| {
+            g.use_static_assets();
+        });
+        app.group("/{org:string}", |g| {
+            g.use_static_assets();
+        });
+        app.group("/t/{org}", |g| {
+            g.use_static_assets();
+        });
+
+        assert_eq!(registered(&mut app), 2);
+    }
+
+    #[test]
+    fn it_does_not_register_a_mount_under_a_catch_all_prefix() {
+        let mut app = App::new();
+        app.group("/files/{*rest}", |g| {
+            g.use_static_assets();
+        });
+
         assert_eq!(registered(&mut app), 0);
+    }
+
+    #[test]
+    fn it_tells_mount_prefixes_apart_by_position() {
+        assert_eq!(mount_key(""), "");
+        assert_eq!(mount_key("/static"), "/static");
+        assert_eq!(mount_key("/{tenant}"), "/{}");
+        assert_eq!(mount_key("/t/{tenant:string}/assets"), "/t/{}/assets");
     }
 
     #[test]
@@ -1392,15 +1538,33 @@ mod tests {
             env.with_content_root("tests/static")
                 .with_fallback_file("index.html")
         });
-        app.group("/{tenant}", |g| {
+        app.group("/files/{*rest}", |g| {
             g.use_static_files();
         });
 
         assert!(
             !app.pipeline
                 .endpoints_mut()
-                .contains(&Method::GET, "/acme/deep/link")
+                .contains(&Method::GET, "/files/a/b/deep/link")
         );
+    }
+
+    #[test]
+    fn it_maps_the_fallback_file_under_a_parameterized_prefix() {
+        let mut app = App::new().with_host_env(|env| {
+            env.with_content_root("tests/static")
+                .with_fallback_file("index.html")
+        });
+        app.group("/{tenant}", |g| {
+            g.use_static_files();
+        });
+
+        for path in ["/acme", "/acme/deep/link"] {
+            assert!(
+                app.pipeline.endpoints_mut().contains(&Method::GET, path),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]

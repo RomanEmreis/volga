@@ -1,9 +1,12 @@
 //! Resolving a request target to a path under the content root
 
-use crate::http::endpoints::route::{percent_decode, split_path};
+use crate::http::endpoints::route::{
+    PathArg, PathArgs, is_dynamic_segment, param_name, percent_decode, split_path,
+};
 use std::{
     ffi::OsStr,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 /// What a request target addresses on a static file mount.
@@ -21,7 +24,11 @@ pub(crate) enum Target {
 ///
 /// The path is read the way the router reads it: split on the separators it was written
 /// with, each segment percent-decoded, and the prefix compared with the decoded segments -
-/// so a mount and a route under one prefix answer the same requests. What is left is kept
+/// so a mount and a route under one prefix answer the same requests. A route parameter in
+/// the prefix, `{tenant}`, matches any one segment, as it does in a route, and plays no part
+/// in what is addressed: `/acme/app.css` and `/other/app.css` under `/{tenant}` both resolve
+/// to `app.css`. A catch-all in the prefix is read as a parameter too; a mount refuses one
+/// before it gets here, since it would leave nothing under it. What is left is kept
 /// in the order it arrived, so what comes out addresses what the request asked for - there
 /// is nothing to reassemble and nothing to re-order. A target the mount does not answer is
 /// `None`: it is outside the prefix, or it carries a segment that does not name a file in
@@ -38,9 +45,9 @@ pub(crate) fn resolve(path: &str, prefix: &str) -> Option<Target> {
     let mut segments = split_path(path).map(percent_decode);
 
     for expected in split_path(prefix) {
-        match segments.next()?.ok()? {
-            segment if segment == expected => continue,
-            _ => return None,
+        let segment = segments.next()?.ok()?;
+        if !is_dynamic_segment(expected) && segment != expected {
+            return None;
         }
     }
 
@@ -58,6 +65,31 @@ pub(crate) fn resolve(path: &str, prefix: &str) -> Option<Target> {
     };
 
     Some(target)
+}
+
+/// The path arguments the route parameters of `prefix` bind in the request target `path`,
+/// named as the prefix names them and in the order it writes them.
+///
+/// Read only once a mount has decided to serve the request, so a request it declines -
+/// under a `/{tenant}` mount, most of what reaches the application - pays nothing for it.
+/// `path` has been resolved against `prefix` by then, so every segment it reads is there
+/// and decodes; one that does not is left out rather than reported.
+pub(crate) fn bind(path: &str, prefix: &str) -> PathArgs {
+    let mut args = PathArgs::new();
+
+    split_path(prefix)
+        .zip(split_path(path))
+        .filter(|(expected, _)| is_dynamic_segment(expected))
+        .filter_map(|(expected, segment)| {
+            let value = percent_decode(segment).ok()?;
+            Some(PathArg {
+                name: Arc::from(param_name(expected)),
+                value: value.into_owned().into_boxed_str(),
+            })
+        })
+        .for_each(|arg| args.push(arg));
+
+    args
 }
 
 /// Pushes `segment` onto `path` when it names a single ordinary component, and returns
@@ -85,7 +117,7 @@ fn push_normal(path: &mut PathBuf, segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, resolve};
+    use super::{Target, bind, resolve};
     use std::path::PathBuf;
 
     fn resolved(path: &str) -> Option<Target> {
@@ -255,5 +287,92 @@ mod tests {
     #[test]
     fn it_declines_a_traversal_out_of_the_prefix() {
         assert_eq!(resolve("/static/../index.html", "/static"), None);
+    }
+
+    #[test]
+    fn it_matches_any_segment_at_a_parameter_of_the_prefix() {
+        for path in [
+            "/acme/app.css",
+            "/other/app.css",
+            "/%61cme/app.css",
+            "//acme//app.css",
+        ] {
+            assert_eq!(
+                resolve(path, "/{tenant}"),
+                Some(Target::Relative(PathBuf::from("app.css"))),
+                "expected `{path}` to be resolved"
+            );
+        }
+
+        assert_eq!(resolve("/acme", "/{tenant}"), Some(Target::Root));
+        assert_eq!(resolve("/acme/", "/{tenant}"), Some(Target::Root));
+    }
+
+    #[test]
+    fn it_still_compares_the_literal_segments_around_a_parameter() {
+        let prefix = "/t/{tenant}/assets";
+
+        assert_eq!(
+            resolve("/t/acme/assets/app.css", prefix),
+            Some(Target::Relative(PathBuf::from("app.css")))
+        );
+        assert_eq!(resolve("/t/acme/assets", prefix), Some(Target::Root));
+
+        for path in ["/u/acme/assets/app.css", "/t/acme/other/app.css", "/t/acme"] {
+            assert_eq!(
+                resolve(path, prefix),
+                None,
+                "expected `{path}` to be declined"
+            );
+        }
+    }
+
+    #[test]
+    fn it_requires_a_segment_for_a_parameter_of_the_prefix() {
+        for path in ["/", "", "//"] {
+            assert_eq!(
+                resolve(path, "/{tenant}"),
+                None,
+                "expected `{path}` to be declined"
+            );
+        }
+    }
+
+    #[test]
+    fn it_declines_a_parameter_value_that_does_not_decode() {
+        assert_eq!(resolve("/%FF/app.css", "/{tenant}"), None);
+        assert_eq!(resolve("/%zz/app.css", "/{tenant}"), None);
+    }
+
+    #[test]
+    fn it_leaves_a_parameter_value_out_of_the_resolved_path() {
+        // Whatever the parameter holds, it names no directory: the path below the prefix is
+        // what is resolved, and it is checked as any other.
+        for path in ["/../app.css", "/acme%2F..%2Fsecret/app.css", "/./app.css"] {
+            assert_eq!(
+                resolve(path, "/{tenant}"),
+                Some(Target::Relative(PathBuf::from("app.css"))),
+                "expected `{path}` to be resolved"
+            );
+        }
+
+        assert_eq!(resolve("/acme/../secret", "/{tenant}"), None);
+    }
+
+    #[test]
+    fn it_binds_the_parameters_of_the_prefix() {
+        let args = bind(
+            "/t/acme%20inc/assets/eu/app.css",
+            "/t/{tenant}/assets/{region:string}",
+        );
+        let bound: Vec<_> = args.iter().map(|arg| (arg.name(), arg.value())).collect();
+
+        assert_eq!(bound, [("tenant", "acme inc"), ("region", "eu")]);
+    }
+
+    #[test]
+    fn it_binds_nothing_under_a_literal_prefix() {
+        assert!(bind("/static/app.css", "/static").is_empty());
+        assert!(bind("/app.css", "").is_empty());
     }
 }
