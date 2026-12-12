@@ -7,10 +7,11 @@
 //! application mapped answers ahead of it.
 
 use reqwest::Method;
+use serde::Deserialize;
 use std::path::PathBuf;
 use volga::headers::{Header, HttpHeaders, headers};
 use volga::test::TestServer;
-use volga::{App, HttpResponse, not_found, ok};
+use volga::{App, HttpResponse, NamedPath, not_found, ok};
 
 headers! {
     (ServedBy, "x-served-by"),
@@ -414,6 +415,86 @@ async fn it_leaves_the_fallback_file_out_of_the_openapi_document() {
     assert!(paths.contains_key("/api/items"));
     for path in ["/", "/{path}", "/static", "/static/{path}"] {
         assert!(!paths.contains_key(path), "{path} is described");
+    }
+
+    server.shutdown().await;
+}
+
+#[derive(Deserialize)]
+struct Tenant {
+    tenant: String,
+}
+
+/// Under a parameterized prefix the shell is the same file for every value, as the files
+/// are (#239).
+#[tokio::test]
+async fn it_serves_the_fallback_file_under_a_parameterized_prefix() {
+    let (_dir, root) = site();
+
+    let server = TestServer::builder()
+        .configure(move |app| with_shell(app, root))
+        .setup(|app| {
+            app.map_get("/api/models", || "models");
+            app.group("/{tenant}", |g| {
+                g.use_static_files();
+            });
+        })
+        .build()
+        .await;
+
+    for tenant in ["acme", "other"] {
+        assert_eq!(
+            get(&server, &format!("/{tenant}/assets/app.css")).await,
+            (200, "CSS".into()),
+            "{tenant}"
+        );
+        assert_eq!(
+            get(&server, &format!("/{tenant}/deep/link")).await,
+            (200, "SHELL".into()),
+            "{tenant}"
+        );
+        assert_eq!(
+            get(&server, &format!("/{tenant}")).await,
+            (200, "INDEX".into()),
+            "{tenant}"
+        );
+    }
+
+    // A literal route is read ahead of the parameter at its position.
+    assert_eq!(get(&server, "/api/models").await, (200, "models".into()));
+
+    let (status, _, allow) = send(&server, Method::POST, "/acme/settings").await;
+    assert_eq!((status, allow.as_deref()), (405, Some("GET,HEAD")));
+
+    assert_eq!(get(&server, "/").await.0, 404);
+
+    server.shutdown().await;
+}
+
+/// The group's middleware reads the tenant around the shell, the files and its routes alike.
+#[tokio::test]
+async fn it_binds_the_prefix_parameter_around_the_fallback_file() {
+    let (_dir, root) = site();
+
+    let server = TestServer::builder()
+        .configure(move |app| with_shell(app, root))
+        .setup(|app| {
+            app.group("/{tenant}", |g| {
+                g.filter(|NamedPath(t): NamedPath<Tenant>| async move { t.tenant == "acme" });
+                g.use_static_files();
+            });
+        })
+        .build()
+        .await;
+
+    assert_eq!(
+        get(&server, "/acme/assets/app.css").await,
+        (200, "CSS".into())
+    );
+    assert_eq!(get(&server, "/acme/deep/link").await, (200, "SHELL".into()));
+
+    for path in ["/other/assets/app.css", "/other/deep/link"] {
+        assert_eq!(get(&server, path).await.0, 400, "{path}");
     }
 
     server.shutdown().await;
