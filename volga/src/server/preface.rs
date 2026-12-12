@@ -22,6 +22,10 @@
 //! the first read already tells the protocol, as it does when a TLS stream holds the request
 //! by the time the handshake ends. The bytes are looked at only until the protocol is known:
 //! after that a read costs one branch.
+//!
+//! With local HTTP/2 streams on (`Http2Limits::with_max_local_streams`), it also tells the
+//! connection's driver which protocol the bytes tell (`local_streams::tell_protocol`), so that
+//! an HTTP/1 connection is polled as it is. For that it follows them with no timeout too.
 
 use std::{
     future::Future,
@@ -49,17 +53,27 @@ pub(super) struct PrefaceDeadline<S> {
     timer: Option<Pin<Box<Sleep>>>,
     /// How many bytes of the HTTP/2 preface the client has sent so far
     matched: usize,
+    /// Whether the bytes are still followed: until they tell the protocol, if there is a
+    /// deadline or a driver to tell it to
+    following: bool,
+    /// Whether to tell the protocol to the driver of the connection's local streams
+    #[cfg(feature = "http2")]
+    tells: bool,
 }
 
 impl<S> PrefaceDeadline<S> {
-    /// Wraps `io`, with no deadline if `timeout` is `None`
+    /// Wraps `io`, with no deadline if `timeout` is `None`. With `tells`, it tells the protocol
+    /// to the driver of the connection's local streams
     #[inline]
-    pub(super) fn new(io: S, timeout: Option<Duration>) -> Self {
+    pub(super) fn new(io: S, timeout: Option<Duration>, tells: bool) -> Self {
         Self {
             io,
             deadline: timeout.map(|timeout| Instant::now() + timeout),
             timer: None,
             matched: 0,
+            following: timeout.is_some() || tells,
+            #[cfg(feature = "http2")]
+            tells,
         }
     }
 
@@ -84,9 +98,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefaceDeadline<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        let Some(deadline) = this.deadline else {
+        if !this.following {
             return Pin::new(&mut this.io).poll_read(cx, buf);
-        };
+        }
 
         let before = buf.filled().len();
         let capacity = buf.remaining();
@@ -101,14 +115,28 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefaceDeadline<S> {
                 };
 
                 if known {
+                    this.following = false;
                     this.deadline = None;
                     this.timer = None;
+
+                    #[cfg(feature = "http2")]
+                    if this.tells && !read.is_empty() {
+                        use super::local_streams::{Protocol, tell_protocol};
+                        tell_protocol(if this.matched == H2_PREFACE.len() {
+                            Protocol::Http2
+                        } else {
+                            Protocol::Http1
+                        });
+                    }
                 }
 
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Pending => {
+                let Some(deadline) = this.deadline else {
+                    return Poll::Pending;
+                };
                 let timer = this
                     .timer
                     .get_or_insert_with(|| Box::pin(sleep_until(deadline)));
@@ -169,7 +197,7 @@ mod tests {
 
     /// The index of the chunk that tells the protocol, if any does
     fn tells(chunks: &[&[u8]]) -> Option<usize> {
-        let mut stream = PrefaceDeadline::new((), None);
+        let mut stream = PrefaceDeadline::new((), None, false);
         chunks.iter().position(|chunk| stream.tells_protocol(chunk))
     }
 
@@ -198,7 +226,7 @@ mod tests {
     #[tokio::test]
     async fn it_times_out_a_silent_client() {
         let (_client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
 
         let err = stream.read(&mut [0u8; 16]).await.unwrap_err();
 
@@ -208,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn it_times_out_a_client_that_stops_inside_the_preface() {
         let (mut client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
         let mut buf = [0u8; 16];
 
         client.write_all(b"PRI * ").await.unwrap();
@@ -221,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn it_stops_timing_once_the_whole_preface_arrives() {
         let (mut client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
         let mut buf = [0u8; 64];
 
         client.write_all(H2_PREFACE).await.unwrap();
@@ -235,7 +263,7 @@ mod tests {
     #[tokio::test]
     async fn it_makes_no_timer_when_the_first_read_tells_the_protocol() {
         let (mut client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
 
         client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
         assert_eq!(stream.read(&mut [0u8; 64]).await.unwrap(), 16);
@@ -247,7 +275,7 @@ mod tests {
     #[tokio::test]
     async fn it_drops_the_timer_once_the_protocol_is_known() {
         let (mut client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
         let mut buf = [0u8; 16];
 
         let read = async { stream.read(&mut buf).await.unwrap() };
@@ -265,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn it_passes_the_end_of_the_stream_on() {
         let (client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
         drop(client);
 
         assert_eq!(stream.read(&mut [0u8; 16]).await.unwrap(), 0);
@@ -274,7 +302,7 @@ mod tests {
     #[tokio::test]
     async fn it_stops_timing_once_the_protocol_is_known() {
         let (mut client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT));
+        let mut stream = PrefaceDeadline::new(server, Some(TIMEOUT), false);
         let mut buf = [0u8; 16];
 
         client.write_all(b"GET").await.unwrap();
@@ -288,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn it_does_not_time_out_without_a_timeout() {
         let (mut client, server) = duplex(64);
-        let mut stream = PrefaceDeadline::new(server, None);
+        let mut stream = PrefaceDeadline::new(server, None, false);
 
         let read = async {
             let mut buf = [0u8; 16];

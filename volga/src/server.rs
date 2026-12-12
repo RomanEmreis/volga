@@ -17,6 +17,8 @@ pub(super) mod http1;
 ))]
 pub(super) mod http2;
 mod linger;
+#[cfg(feature = "http2")]
+mod local_streams;
 // The builds that serve through `hyper_util::server::conn::auto` or the HTTP/2 builder, where
 // the first bytes of a connection are read before hyper's HTTP/1 timer runs, and that have a
 // header read timeout to bound them with. A build of HTTP/1 alone serves through the HTTP/1
@@ -55,8 +57,20 @@ fn log_connection_error(err: &(dyn std::error::Error + 'static)) {
     any(feature = "ws", feature = "http2")
 ))]
 fn bound_preface<S>(io: S, env: &AppEnv) -> preface::PrefaceDeadline<S> {
-    preface::PrefaceDeadline::new(io, env.header_read_timeout)
+    #[cfg(feature = "http2")]
+    let tells = env.http2_limits.local_streams() > 0;
+    #[cfg(not(feature = "http2"))]
+    let tells = false;
+    preface::PrefaceDeadline::new(io, env.header_read_timeout, tells)
 }
+
+/// Whether `PrefaceDeadline` tells the driver of a connection's local streams which protocol
+/// the connection speaks: in the builds that have it, the ones whose connections can be either
+#[cfg(feature = "http2")]
+const TELLS_PROTOCOL: bool = cfg!(all(
+    any(feature = "http1", feature = "tls"),
+    any(feature = "ws", feature = "http2")
+));
 
 /// Leaves the stream as it is: hyper's HTTP/1 timer runs from the first byte, or the build has
 /// no header read timeout
