@@ -1,10 +1,11 @@
 #![allow(missing_docs)]
 #![cfg(all(feature = "test", feature = "static-files"))]
 
+use serde::Deserialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use volga::app::HostEnv;
 use volga::headers::{ETagSource, Header, HttpHeaders, headers};
-use volga::{HttpResponse, ok, test::TestServer};
+use volga::{HttpResponse, NamedPath, ok, test::TestServer};
 
 headers! {
     (ServedBy, "x-served-by"),
@@ -1196,6 +1197,184 @@ async fn it_emits_weak_tags_from_either_source() {
 
         assert!(etag.starts_with("W/\""), "{target}: {etag}");
     }
+
+    server.shutdown().await;
+}
+
+/// What `tests/static/assets/app.css` holds, read from disk: a checkout may have rewritten
+/// its line endings, as `core.autocrlf` does on Windows.
+fn app_css() -> String {
+    std::fs::read_to_string("tests/static/assets/app.css").unwrap()
+}
+
+#[derive(Deserialize)]
+struct Tenant {
+    tenant: String,
+}
+
+/// Binds the tenant and nothing else, so it fails where any other parameter is bound.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct TenantOnly {
+    tenant: String,
+}
+
+/// A parameter in the group's prefix matches any one segment and names no directory, as it
+/// names none for a route the group maps (#239).
+#[tokio::test]
+async fn it_serves_the_same_files_for_every_value_of_a_prefix_parameter() {
+    let server = TestServer::builder()
+        .configure(|app| app.set_host_env(HostEnv::new("tests/static")))
+        .setup(|app| {
+            app.group("/{tenant}", |g| {
+                g.use_static_assets();
+            });
+        })
+        .build()
+        .await;
+
+    for path in [
+        "/acme/assets/app.css",
+        "/other/assets/app.css",
+        "/a%20b/assets/app.css",
+    ] {
+        let response = server.client().get(server.url(path)).send().await.unwrap();
+
+        assert!(response.status().is_success(), "{path}");
+        assert_eq!(response.text().await.unwrap(), app_css(), "{path}");
+    }
+
+    let index = server
+        .client()
+        .get(server.url("/acme"))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(index.status().is_success());
+    assert_eq!(index.headers().get("Content-Type").unwrap(), "text/html");
+
+    // `/` has no segment for the parameter, `/assets/app.css` reads `assets` as the tenant
+    // and asks for `app.css` under the root, and the tenant is not a directory either.
+    for path in ["/", "/assets/app.css", "/acme/acme/assets/app.css"] {
+        let response = server.client().get(server.url(path)).send().await.unwrap();
+
+        assert_eq!(response.status(), 404, "{path}");
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn it_serves_files_under_literal_segments_around_a_prefix_parameter() {
+    let server = TestServer::builder()
+        .configure(|app| app.set_host_env(HostEnv::new("tests/static")))
+        .setup(|app| {
+            app.group("/t/{tenant}", |tenant| {
+                tenant.group("/static", |g| {
+                    g.use_static_assets();
+                });
+            });
+        })
+        .build()
+        .await;
+
+    let response = server
+        .client()
+        .get(server.url("/t/acme/static/assets/app.css"))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(response.status().is_success());
+    assert_eq!(response.text().await.unwrap(), app_css());
+
+    for path in ["/u/acme/static/assets/app.css", "/t/acme/assets/app.css"] {
+        let response = server.client().get(server.url(path)).send().await.unwrap();
+
+        assert_eq!(response.status(), 404, "{path}");
+    }
+
+    server.shutdown().await;
+}
+
+/// The group's middleware reads the parameter of its prefix around a file as it reads it
+/// around a route, which is how a group keeps its files to the tenants it knows.
+#[tokio::test]
+async fn it_binds_the_prefix_parameter_for_the_group_middleware_around_a_file() {
+    let server = TestServer::builder()
+        .configure(|app| app.set_host_env(HostEnv::new("tests/static")))
+        .setup(|app| {
+            app.group("/{tenant}", |g| {
+                g.filter(|NamedPath(t): NamedPath<Tenant>| async move { t.tenant == "acme" });
+                g.map_get("/info", |NamedPath(t): NamedPath<Tenant>| async move {
+                    ok!(t.tenant)
+                });
+                g.use_static_assets();
+            });
+        })
+        .build()
+        .await;
+
+    let allowed = server
+        .client()
+        .get(server.url("/acme/assets/app.css"))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(allowed.status().is_success());
+    assert_eq!(allowed.text().await.unwrap(), app_css());
+
+    let denied = server
+        .client()
+        .get(server.url("/other/assets/app.css"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(denied.status(), 400);
+
+    // The mount declines `info`, so the route answers it under the same filter.
+    let route = server
+        .client()
+        .get(server.url("/acme/info"))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(route.status().is_success());
+    assert_eq!(route.text().await.unwrap(), "\"acme\"");
+
+    server.shutdown().await;
+}
+
+/// A file answers ahead of a route mapped for the same path, so what the router bound for
+/// that route does not reach the middleware around the file: the prefix's parameters do.
+#[tokio::test]
+async fn it_binds_the_prefix_parameters_alone_around_a_file() {
+    let server = TestServer::builder()
+        .configure(|app| app.set_host_env(HostEnv::new("tests/static")))
+        .setup(|app| {
+            app.group("/{tenant}", |g| {
+                g.filter(|_: NamedPath<TenantOnly>| async move { true });
+                g.map_get("/{id}", || async { ok!("route") });
+                g.use_static_assets();
+            });
+        })
+        .build()
+        .await;
+
+    let response = server
+        .client()
+        .get(server.url("/acme/index.html"))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(response.status().is_success());
+    assert_eq!(response.headers().get("Content-Type").unwrap(), "text/html");
 
     server.shutdown().await;
 }

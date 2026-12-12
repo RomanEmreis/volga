@@ -335,16 +335,24 @@ async fn it_starts_when_group_middleware_reaches_only_mounts_that_are_turned_dow
     let server = TestServer::builder()
         .configure(|app| app.with_host_env(|env| env.with_content_root("tests/static")))
         .setup(|app| {
-            // A mount under a route parameter is turned down when it is registered
-            app.group("/{tenant}", |tenant| {
-                tenant.with(|_: Dc<Unregistered>, next: Next| next);
-                tenant.use_static_assets();
+            // A mount under a catch-all is turned down when it is registered
+            app.group("/files/{*rest}", |files| {
+                files.with(|_: Dc<Unregistered>, next: Next| next);
+                files.use_static_assets();
             });
             // So is a second mount on a prefix another mount answers
             app.group("/static", |first| {
                 first.use_static_assets();
             });
             app.group("/static", |second| {
+                second.filter(|_: Dc<Unregistered>| true);
+                second.use_static_assets();
+            });
+            // A parameter is matched by its position, so `/{org}` is the prefix of `/{tenant}`
+            app.group("/{tenant}", |first| {
+                first.use_static_assets();
+            });
+            app.group("/{org}", |second| {
                 second.filter(|_: Dc<Unregistered>| true);
                 second.use_static_assets();
             });

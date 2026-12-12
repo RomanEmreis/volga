@@ -136,7 +136,7 @@ impl HttpRequestMut {
 
     /// Returns the scope of the request, for a middleware that writes to it
     #[inline]
-    #[cfg(feature = "jwt-auth")]
+    #[cfg(any(feature = "jwt-auth", feature = "static-files"))]
     pub(crate) fn scope_mut(&mut self) -> Option<&mut HttpRequestScope> {
         self.inner.scope_mut()
     }
