@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use volga::headers::{Header, HttpHeaders, headers};
 use volga::test::TestServer;
-use volga::{App, HttpResponse, NamedPath, not_found, ok};
+use volga::{App, HttpResponse, NamedPath, Path, not_found, ok};
 
 headers! {
     (ServedBy, "x-served-by"),
@@ -494,6 +494,49 @@ async fn it_binds_the_prefix_parameter_around_the_fallback_file() {
     assert_eq!(get(&server, "/acme/deep/link").await, (200, "SHELL".into()));
 
     for path in ["/other/assets/app.css", "/other/deep/link"] {
+        assert_eq!(get(&server, path).await.0, 400, "{path}");
+    }
+
+    server.shutdown().await;
+}
+
+/// Binds the tenant and nothing else, so it fails where any other parameter is bound.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct TenantOnly {
+    tenant: String,
+}
+
+/// The shell's `{*path}` is the router's own, not one the group wrote, so the group's
+/// middleware sees the parameters of its prefix alone around the shell - as around a file,
+/// and as around the fallback of a group.
+#[tokio::test]
+async fn it_hides_the_shell_catch_all_from_the_group_middleware() {
+    let (_dir, root) = site();
+
+    let server = TestServer::builder()
+        .configure(move |app| with_shell(app, root))
+        .setup(|app| {
+            app.group("/{tenant}", |g| {
+                g.filter(|tenant: Path<String>| async move { tenant.into_inner() == "acme" });
+                g.filter(|_: NamedPath<TenantOnly>| async move { true });
+                g.use_static_files();
+            });
+        })
+        .build()
+        .await;
+
+    for (path, expected) in [
+        ("/acme", "INDEX"),
+        ("/acme/assets/app.css", "CSS"),
+        ("/acme/settings", "SHELL"),
+        ("/acme/deep/link", "SHELL"),
+    ] {
+        assert_eq!(get(&server, path).await, (200, expected.into()), "{path}");
+    }
+
+    for path in ["/other/assets/app.css", "/other/settings"] {
         assert_eq!(get(&server, path).await.0, 400, "{path}");
     }
 

@@ -36,9 +36,12 @@
 //!
 //! The group's middleware reads the value around a file as it reads it around a route -
 //! through `NamedPath<T>`, `Path<T>` and the other path extractors - so a `filter` or an
-//! `authorize` of the group decides which tenants get the files. Around a file, the path
-//! parameters are those of the mount's prefix and no others: a route the router matched for
-//! the same path, the fallback file's catch-all among them, is not what answers.
+//! `authorize` of the group decides which tenants get the files. Around a file and around the
+//! fallback file alike, the path parameters are those of the mount's prefix and no others: a
+//! route the router matched for the same path is not what answers a file, and the catch-all
+//! the shell is mapped with is the router's own, hidden as the tail of a group's
+//! [fallback](RouteGroup::map_fallback) is. So a `Path<String>` reads the tenant around a
+//! file, a deep link and the mount point.
 //!
 //! Two consequences are worth knowing before mounting under one:
 //!
@@ -130,7 +133,7 @@ use crate::{
             handlers::{Func, RouteHandler},
             route::{
                 Layer, PathArgs, RoutePipeline, check_literal, is_catch_all_segment,
-                is_dynamic_segment, join_path, split_path,
+                is_dynamic_segment, join_path, param_count, split_path,
             },
         },
     },
@@ -378,7 +381,9 @@ impl StaticMount {
             return;
         }
 
-        if let Some(shell) = self.shell.take() {
+        if let Some(mut shell) = self.shell.take() {
+            // Outermost, ahead of the middleware of every group around the mount
+            shell.prepend(&[hide_shell_tail(param_count(&self.prefix))]);
             map_shell(app, &self.prefix, shell);
         }
 
@@ -393,6 +398,27 @@ impl StaticMount {
 fn shell() -> RoutePipeline {
     let handler: RouteHandler = Func::new(fallback);
     Layer::Handler(handler).into()
+}
+
+/// The layer at the head of the fallback file's pipeline that drops the binding of
+/// [`SHELL_TAIL`], so the middleware around the shell sees the `prefix_params` parameters of
+/// the mount's prefix and nothing else.
+///
+/// The catch-all is the router's own, not one the application wrote, so it is hidden the
+/// way the tail of a group's fallback is: the group's middleware reads `{tenant}` with a
+/// `Path<String>` around the shell as it does around a file. It is the last thing a lookup
+/// binds, and the shell is the only one bound at its position, so it is the last argument;
+/// at the mount point itself nothing is bound past the prefix and nothing is dropped. A
+/// layer of this pipeline rather than a flag the router reads, so no other route pays for it.
+fn hide_shell_tail(prefix_params: usize) -> MiddlewareFn {
+    Arc::new(move |mut ctx: HttpContext, next: NextFn| {
+        if let Some(scope) = ctx.request_mut().scope_mut()
+            && scope.params.len() > prefix_params
+        {
+            scope.params.pop();
+        }
+        next(ctx)
+    })
 }
 
 /// Maps the route that answers a `GET` or a `HEAD` under `prefix` with the fallback file: the
