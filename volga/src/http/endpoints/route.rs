@@ -718,15 +718,12 @@ impl RouteNode {
 
     #[cfg(feature = "middleware")]
     pub(super) fn compose(&mut self) {
-        // Compose all static routes
         self.static_routes.iter_mut().for_each(|r| r.node.compose());
 
-        // Compose a dynamic route if present
         if let Some(route) = self.dynamic_route.as_mut() {
             route.node.compose();
         }
 
-        // Compose a catch-all route if present
         if let Some(catch_all) = self.catch_all.as_mut() {
             catch_all.resource.compose();
         }
@@ -748,28 +745,25 @@ impl RouteNode {
         routes: &mut Vec<super::meta::RouteInfo>,
         segments: &mut Vec<PathSegment<'tree>>,
     ) {
-        // Traverse static routes
         for route in self.static_routes.iter() {
             segments.push(PathSegment::Static(&route.path));
             route.node.traverse_routes(routes, segments);
             segments.pop();
         }
 
-        // Traverse dynamic route (if any)
         if let Some(route) = &self.dynamic_route {
             segments.push(PathSegment::Dynamic(&route.path));
             route.node.traverse_routes(routes, segments);
             segments.pop();
         }
 
-        // Record the catch-all route (if any), which has nothing below it
+        // A catch-all has nothing below it, so its routes are recorded rather than traversed
         if let Some(catch_all) = &self.catch_all {
             segments.push(PathSegment::CatchAll(&catch_all.name));
             catch_all.resource.record_routes(routes, segments);
             segments.pop();
         }
 
-        // Record handlers for this node
         self.resource.record_routes(routes, segments);
     }
 

@@ -460,7 +460,7 @@ impl HttpRequestMut {
     /// # }
     /// ```
     // Not an `async fn`, which keeps `self` as a parameter and moves it to a second slot of
-    // the future: 928 bytes against 496, for a request of 432
+    // the future, nearly doubling its size
     #[inline]
     #[allow(clippy::manual_async_fn)]
     pub fn try_map_body_async<F, Fut>(mut self, f: F) -> impl Future<Output = Result<Self, Error>>
@@ -494,7 +494,7 @@ impl HttpRequestMut {
                 head holds the request scope, which is not exposed"
     )]
     pub fn from_parts(mut parts: Parts, body: HttpBody) -> Self {
-        // `into_parts` left the scope in the extensions, where it lived before it was a field
+        // `into_parts` hands the scope over in the extensions; it is taken back as a field
         let scope = parts.extensions.remove::<HttpRequestScope>();
         let inner = HttpRequest::from_parts(parts, body);
         let inner = match scope {

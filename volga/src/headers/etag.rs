@@ -345,7 +345,6 @@ pub(crate) fn parse_etag_ref(raw: &str) -> Result<ETagRef<'_>, Error> {
 #[inline]
 fn validate_tag(tag: &str) -> Result<(), Error> {
     if tag.is_empty() {
-        // pick your error ctor
         return Err(Error::client_error("ETag tag is empty"));
     }
 

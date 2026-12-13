@@ -17,7 +17,7 @@ pub(crate) async fn read_file_bytes(response: &mut HttpResponse) -> Vec<u8> {
 
     // If the file starts with a UTF-8 BOM (EF BB BF), remove it
     if buffer.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        buffer.drain(0..3); // This removes the first three bytes
+        buffer.drain(0..3);
     }
 
     buffer
@@ -32,7 +32,7 @@ pub(crate) async fn read_file(path: impl AsRef<Path>) -> Vec<u8> {
 
     // If the file starts with a UTF-8 BOM (EF BB BF), remove it
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        bytes.drain(0..3); // This removes the first three bytes
+        bytes.drain(0..3);
     }
 
     bytes

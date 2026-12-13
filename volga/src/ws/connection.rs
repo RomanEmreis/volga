@@ -407,7 +407,6 @@ impl WebSocketConnection {
             None
         };
 
-        // use remove instead of get
         let on_upgrade = parts
             .extensions
             .get::<OnUpgrade>()

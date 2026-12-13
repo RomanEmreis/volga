@@ -166,7 +166,6 @@ mod tests {
         let req = Request::get("/get?name=John&age=33").body(()).unwrap();
 
         let (parts, _) = req.into_parts();
-        //let uri = "https://www.example.com/api/get?name=John&age=33".parse::<Uri>().unwrap();
 
         let query = Query::<User>::from_payload(Payload::Parts(RequestHead::from_parts(&parts)))
             .await
@@ -181,7 +180,6 @@ mod tests {
         let req = Request::get("/get?name=John").body(()).unwrap();
 
         let (parts, _) = req.into_parts();
-        //let uri = "https://www.example.com/api/get?name=John".parse::<Uri>().unwrap();
 
         let query =
             Query::<OptionalUser>::from_payload(Payload::Parts(RequestHead::from_parts(&parts)))
@@ -197,7 +195,6 @@ mod tests {
         let req = Request::get("/get?name=John&age=33").body(()).unwrap();
 
         let (parts, _) = req.into_parts();
-        //let uri = "https://www.example.com/api/get?name=John&age=33".parse::<Uri>().unwrap();
 
         let query = Query::<HashMap<String, String>>::from_payload(Payload::Parts(
             RequestHead::from_parts(&parts),

@@ -81,7 +81,7 @@ mod tests {
     use futures_util::future::{Ready, err, ok};
     use hyper::Request;
 
-    // Test extractors for testing
+    // Extractors the wrapper is tested with
     struct SuccessExtractor;
 
     impl FromPayload for SuccessExtractor {

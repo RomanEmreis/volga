@@ -729,7 +729,6 @@ impl App {
             Cow::Owned(canonical_path(pattern.as_ref()))
         };
 
-        // use &str view only for registration
         let path: &str = pattern.as_ref();
 
         // A handler reading more path parameters than the route declares fails every request
