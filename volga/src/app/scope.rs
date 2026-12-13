@@ -32,6 +32,9 @@ use crate::{
     status,
 };
 
+#[cfg(feature = "http1")]
+use crate::app::host::check_host;
+
 #[cfg(feature = "tls")]
 use crate::{headers::STRICT_TRANSPORT_SECURITY, tls::HstsHeader};
 
@@ -182,8 +185,8 @@ impl Scope {
     }
 }
 
-/// Settles everything about `request` that does not wait - the header limits, the request
-/// scope, the route and the arguments of the error handler - and returns the future that
+/// Settles everything about `request` that does not wait - the header limits, the `Host`
+/// header of HTTP/1.x, the request scope, the route and the arguments of the error handler - and returns the future that
 /// answers it, through the error handler if it fails
 ///
 /// A plain function, so that nothing it reads or moves is kept in the future of the request:
@@ -218,6 +221,16 @@ fn dispatch(
             tracing::warn!("Request rejected due to headers exceeding configured limits");
 
             return Either::Left(ready(status!(431, text: REQUEST_HEADERS_TOO_LARGE_MESSAGE)));
+        }
+
+        #[cfg(feature = "http1")]
+        if env.host_validation
+            && let Err(err) = check_host(request.version(), request.uri(), headers)
+        {
+            #[cfg(feature = "tracing")]
+            tracing::warn!("Request rejected due to its Host header: {}", err.message());
+
+            return Either::Left(ready(status!(400, text: err.message())));
         }
     }
 

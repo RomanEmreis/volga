@@ -83,6 +83,11 @@ pub(crate) struct AppEnv {
     #[cfg(any(feature = "http1", feature = "tls"))]
     pub(crate) header_read_timeout: Option<Duration>,
 
+    /// Whether an HTTP/1.x request is answered `400` for a missing, repeated or invalid
+    /// `Host` header.
+    #[cfg(feature = "http1")]
+    pub(crate) host_validation: bool,
+
     /// Request/Middleware pipeline
     pub(super) pipeline: Pipeline,
 
@@ -250,6 +255,8 @@ impl TryFrom<App> for AppEnv {
                 Limit::Limited(timeout) => Some(timeout),
                 Limit::Unlimited => None,
             },
+            #[cfg(feature = "http1")]
+            host_validation: app.host_validation,
             cache_control: default_cache_control,
             #[cfg(any(
                 feature = "decompression-brotli",

@@ -1,6 +1,11 @@
 //! HTTP to HTTPS redirection middleware
 
-use crate::{HttpBody, HttpResult, error::Error, status, tls::request_authority};
+use crate::{
+    HttpBody, HttpResult,
+    error::Error,
+    status,
+    tls::{authority_host, request_authority},
+};
 use std::future::{Ready, ready};
 
 use hyper::{
@@ -45,9 +50,12 @@ impl<B> Service<Request<B>> for HttpsRedirectionMiddleware {
 fn redirect(parts: Parts, https_port: u16) -> HttpResult {
     // With no host to send the client to there is nothing to redirect to, and RFC 9112
     // Section 3.2 answers such a request `400`: one without `Host`, with more than one, or with
-    // one that is not a valid authority
-    let Some(authority) =
-        request_authority(&parts.uri, &parts.headers).and_then(|a| Authority::try_from(a).ok())
+    // one that is not a valid authority. The host is borrowed from the request, and the
+    // authority of the redirect, the one string built here, is parsed without a copy
+    let Some(authority) = request_authority(&parts.uri, &parts.headers)
+        .map(authority_host)
+        .filter(|host| !host.is_empty())
+        .and_then(|host| Authority::try_from(format!("{host}:{https_port}")).ok())
     else {
         return status!(400);
     };
@@ -55,11 +63,7 @@ fn redirect(parts: Parts, https_port: u16) -> HttpResult {
     let mut uri_parts = parts.uri.into_parts();
 
     uri_parts.scheme = Some(Scheme::HTTPS);
-    uri_parts.authority = Some(
-        format!("{}:{https_port}", authority.host())
-            .parse()
-            .map_err(HttpsRedirectionError::invalid_uri)?,
-    );
+    uri_parts.authority = Some(authority);
     if uri_parts.path_and_query.is_none() {
         uri_parts.path_and_query = Some(PathAndQuery::from_static("/"));
     }
@@ -79,11 +83,6 @@ fn redirect(parts: Parts, https_port: u16) -> HttpResult {
 struct HttpsRedirectionError;
 
 impl HttpsRedirectionError {
-    #[inline]
-    fn invalid_uri(error: hyper::http::uri::InvalidUri) -> Error {
-        Error::server_error(error)
-    }
-
     #[inline]
     fn invalid_uri_parts(error: hyper::http::uri::InvalidUriParts) -> Error {
         Error::server_error(error)
@@ -160,8 +159,18 @@ mod tests {
 
     #[test]
     fn it_answers_400_to_a_host_that_is_not_an_authority() {
-        let response = redirect(parts("/path", &["exa mple.com"]), 8443).unwrap();
+        for host in ["exa mple.com", "user@example.com", "", ":8080", "[::1"] {
+            let response = redirect(parts("/path", &[host]), 8443).unwrap();
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{host:?}");
+        }
+    }
+
+    #[test]
+    fn it_keeps_a_trailing_dot_of_the_host() {
+        assert_eq!(
+            location(parts("/path", &["example.com.:8080"])),
+            "https://example.com.:8443/path"
+        );
     }
 }

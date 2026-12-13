@@ -73,6 +73,8 @@ impl App {
             shutdown_timeout_secs: Option<u64>,
             #[cfg(any(feature = "http1", feature = "tls"))]
             header_read_timeout_secs: Option<u64>,
+            #[cfg(feature = "http1")]
+            host_validation: Option<bool>,
         }
 
         let Some(s) = parse_section::<ServerSection>(value, "server")? else {
@@ -110,6 +112,14 @@ impl App {
             } else {
                 crate::Limit::Limited(std::time::Duration::from_secs(secs))
             });
+        }
+        #[cfg(feature = "http1")]
+        if let Some(enabled) = s.host_validation {
+            self = if enabled {
+                self.with_host_validation()
+            } else {
+                self.without_host_validation()
+            };
         }
 
         Ok(self)
@@ -494,6 +504,28 @@ mod tests {
         let app = App::new().with_config(|cfg| cfg.with_file(&path));
 
         assert_eq!(app.header_read_timeout(), crate::Limit::Unlimited);
+    }
+
+    #[test]
+    #[cfg(feature = "http1")]
+    fn server_section_disables_host_validation() {
+        let file = write_toml("[server]\nhost_validation = false\n");
+        let path = file.path().to_str().unwrap().to_owned();
+
+        let app = App::new().with_config(|cfg| cfg.with_file(&path));
+
+        assert!(!app.host_validation());
+    }
+
+    #[test]
+    #[cfg(feature = "http1")]
+    fn server_section_keeps_host_validation_by_default() {
+        let file = write_toml("[server]\nport = 8181\n");
+        let path = file.path().to_str().unwrap().to_owned();
+
+        let app = App::new().with_config(|cfg| cfg.with_file(&path));
+
+        assert!(app.host_validation());
     }
 
     #[test]

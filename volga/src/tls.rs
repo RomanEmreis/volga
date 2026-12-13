@@ -2,9 +2,13 @@
 
 use crate::{
     App,
-    app::{AppEnv, shutdown::drain_connections},
+    app::{
+        AppEnv,
+        host::{HostHeader, is_valid_host},
+        shutdown::drain_connections,
+    },
     error::Error,
-    headers::{HOST, HeaderMap, HeaderValue},
+    headers::{HeaderMap, HeaderValue},
 };
 use hyper::Uri;
 use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
@@ -963,16 +967,22 @@ impl App {
 /// `HstsHeader::new` does.
 #[inline]
 fn normalize_host(host: &str) -> &str {
-    let host = host.trim();
-    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    authority_host(host.trim()).trim_end_matches('.')
+}
 
-    let host = match host.strip_prefix('[') {
+/// The host of an authority, borrowed from it: a userinfo and any port are dropped, so
+/// `user@Example.com.:8443` becomes `Example.com.`, and an IPv6 literal keeps its brackets.
+#[inline]
+fn authority_host(authority: &str) -> &str {
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+
+    match host.strip_prefix('[') {
         // An IPv6 literal carries colons of its own, so its port can only follow the bracket
         Some(literal) => literal.find(']').map_or(host, |end| &host[..end + 2]),
         None => host.split_once(':').map_or(host, |(name, _)| name),
-    };
-
-    host.trim_end_matches('.')
+    }
 }
 
 /// The authority a request is addressed to: the one its target carries, if any, and its
@@ -983,17 +993,17 @@ fn normalize_host(host: &str) -> &str {
 /// (RFC 9113 Section 8.3.1). An HTTP/1.1 target in absolute form carries one as well, and
 /// RFC 9112 Section 3.2.2 has it take precedence over `Host`.
 ///
-/// A `Host` header that appears more than once, or whose value is not visible ASCII, yields
-/// `None`: RFC 9112 Section 3.2 has such a request rejected rather than read.
+/// A `Host` header that appears more than once, or whose value is empty or not made of the
+/// bytes of `uri-host [ ":" port ]`, yields `None`: RFC 9112 Section 3.2 has such a request
+/// rejected rather than read. Nothing is copied: the value returned borrows the request.
 #[inline]
 fn request_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
     if let Some(authority) = uri.authority() {
         return Some(authority.as_str());
     }
 
-    let mut hosts = headers.get_all(HOST).iter();
-    match (hosts.next(), hosts.next()) {
-        (Some(host), None) => host.to_str().ok(),
+    match HostHeader::of(headers) {
+        HostHeader::One(host) if is_valid_host(host.as_bytes()) => host.to_str().ok(),
         _ => None,
     }
 }
@@ -1002,9 +1012,10 @@ fn request_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str
 mod tests {
     use super::{
         CERT_FILE_NAME, ClientAuth, DEFAULT_MAX_AGE, DEFAULT_PORT, HstsConfig, KEY_FILE_NAME,
-        RedirectionConfig, TlsConfig, normalize_host,
+        RedirectionConfig, TlsConfig, authority_host, normalize_host,
     };
-    use super::{HOST, HeaderMap, HeaderValue, Uri, request_authority};
+    use super::{HeaderMap, HeaderValue, Uri, request_authority};
+    use crate::headers::HOST;
     use crate::{App, tls::HstsHeader};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1352,6 +1363,9 @@ mod tests {
     #[test]
     fn it_normalizes_host_without_allocating() {
         assert_eq!(normalize_host(" example.com. "), "example.com");
+        assert_eq!(authority_host("user@Example.com.:8443"), "Example.com.");
+        assert_eq!(authority_host("[::1]:8443"), "[::1]");
+        assert_eq!(authority_host("example.com"), "example.com");
         assert_eq!(normalize_host("Example.COM:443"), "Example.COM");
         assert_eq!(normalize_host("example.com:80"), "example.com");
         assert_eq!(normalize_host("example.com:8443"), "example.com");
@@ -1506,5 +1520,14 @@ mod tests {
             request_authority(&Uri::from_static("/path"), &headers),
             None
         );
+    }
+
+    #[test]
+    fn it_finds_no_authority_in_an_empty_or_invalid_host_header() {
+        for host in ["", "exa mple.com", "user@example.com", "example.com/path"] {
+            let (uri, headers) = uri_and_headers("/path", &[host]);
+
+            assert_eq!(request_authority(&uri, &headers), None, "{host:?}");
+        }
     }
 }
