@@ -77,6 +77,8 @@ pub(crate) use app_env::AppEnv;
 mod app_env;
 pub(crate) mod connection;
 mod greeter;
+#[cfg(any(feature = "http1", feature = "tls"))]
+pub(crate) mod host;
 #[cfg(feature = "static-files")]
 mod host_env;
 pub(crate) mod pipeline;
@@ -240,6 +242,13 @@ pub struct App {
     #[cfg(any(feature = "http1", feature = "tls"))]
     header_read_timeout: Limit<Duration>,
 
+    /// Whether an HTTP/1.x request is answered `400` for a missing, repeated or invalid
+    /// `Host` header
+    ///
+    /// Default: `true`
+    #[cfg(feature = "http1")]
+    host_validation: bool,
+
     /// Pre-built config store (populated by `with_config`/`with_default_config`, passed to `AppEnv`)
     #[cfg(feature = "config")]
     pub(crate) config_store: Option<Arc<crate::config::ConfigStore>>,
@@ -331,6 +340,8 @@ impl App {
             max_connections: Limit::Default,
             #[cfg(any(feature = "http1", feature = "tls"))]
             header_read_timeout: Limit::Default,
+            #[cfg(feature = "http1")]
+            host_validation: true,
             cache_control: None,
             show_greeter: cfg!(debug_assertions),
             #[cfg(feature = "http2")]
@@ -484,6 +495,12 @@ impl App {
     #[cfg(all(test, feature = "config", any(feature = "http1", feature = "tls")))]
     pub(crate) fn header_read_timeout(&self) -> Limit<Duration> {
         self.header_read_timeout
+    }
+
+    /// Returns whether the `Host` header of HTTP/1.x requests is validated.
+    #[cfg(all(test, feature = "config", feature = "http1"))]
+    pub(crate) fn host_validation(&self) -> bool {
+        self.host_validation
     }
 
     /// Replaces the host and/or the port of the current address, keeping whichever half
@@ -801,6 +818,58 @@ impl App {
         }
 
         self.header_read_timeout = timeout;
+        self
+    }
+
+    /// Enables the validation of the `Host` header of HTTP/1.x requests.
+    ///
+    /// As RFC 9112 Section 3.2 requires, the server answers `400 Bad Request`, before any
+    /// middleware or handler runs, to:
+    ///
+    /// - an HTTP/1.1 request without `Host`;
+    /// - a request with more than one `Host` header;
+    /// - a request whose `Host` is empty or holds a byte that `uri-host [ ":" port ]` cannot
+    ///   hold, such as a userinfo (`user@`), a path, whitespace or a non-ASCII byte.
+    ///
+    /// The value is not checked when the request target names its own authority
+    /// (`GET http://example.com/ HTTP/1.1`, or the target of `CONNECT`), which takes
+    /// precedence over `Host`. An HTTP/1.0 request may come without `Host`.
+    ///
+    /// HTTP/2 requests carry the authority as a pseudo-header and are not affected.
+    ///
+    /// Default: *enabled*. See [`App::without_host_validation`] to turn it off.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_host_validation();
+    /// ```
+    #[cfg(feature = "http1")]
+    pub fn with_host_validation(mut self) -> Self {
+        self.host_validation = true;
+        self
+    }
+
+    /// Disables the validation of the `Host` header of HTTP/1.x requests.
+    ///
+    /// Requests without `Host`, with more than one `Host` header or with an invalid one then
+    /// reach the application as they are. Turn it off only for clients that cannot be fixed
+    /// and only behind a proxy that does not depend on `Host` itself: a cache or a proxy that
+    /// reads one of two `Host` headers while the application reads the other is the reason
+    /// the check exists. The `Header<Host>` extractor reads the first of several values.
+    ///
+    /// Default: *enabled*. See [`App::with_host_validation`] for what is checked.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().without_host_validation();
+    /// ```
+    #[cfg(feature = "http1")]
+    pub fn without_host_validation(mut self) -> Self {
+        self.host_validation = false;
         self
     }
 
@@ -1529,6 +1598,29 @@ mod tests {
     #[test]
     fn it_enables_no_delay_again() {
         assert!(App::new().without_no_delay().with_no_delay().no_delay);
+    }
+
+    #[test]
+    #[cfg(feature = "http1")]
+    fn it_enables_host_validation_by_default() {
+        assert!(App::new().host_validation);
+    }
+
+    #[test]
+    #[cfg(feature = "http1")]
+    fn it_disables_host_validation() {
+        assert!(!App::new().without_host_validation().host_validation);
+    }
+
+    #[test]
+    #[cfg(feature = "http1")]
+    fn it_enables_host_validation_again() {
+        assert!(
+            App::new()
+                .without_host_validation()
+                .with_host_validation()
+                .host_validation
+        );
     }
 
     #[test]
