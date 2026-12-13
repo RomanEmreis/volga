@@ -50,14 +50,43 @@ impl TokenBucket {
         }
     }
 
-    /// Sets an optional eviction period for cleaning up old client state.
+    /// Sets how long the state of a client that sends no requests is kept.
+    ///
+    /// Stale state is removed lazily, by later requests; there is no background task.
+    ///
+    /// Default: 1 minute.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga::{App, rate_limiting::{TokenBucket, by}};
+    ///
+    /// let mut app = App::new()
+    ///     .with_token_bucket(TokenBucket::new(100, 10.0).with_eviction(Duration::from_secs(600)));
+    ///
+    /// app.use_token_bucket(by::ip());
+    /// ```
     #[inline]
     pub fn with_eviction(mut self, eviction: Duration) -> Self {
         self.eviction = Some(eviction);
         self
     }
 
-    /// Sets the optional name of this policy.
+    /// Names this policy, so that a partition key selects it with
+    /// [`using`](crate::rate_limiting::RateLimitKeySource::using).
+    ///
+    /// A policy without a name is the default one for its algorithm.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga::{App, rate_limiting::{TokenBucket, by}};
+    ///
+    /// let mut app = App::new()
+    ///     .with_token_bucket(TokenBucket::new(100, 10.0).with_name("burst"));
+    ///
+    /// app.use_token_bucket(by::ip().using("burst"));
+    /// ```
     #[inline]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());

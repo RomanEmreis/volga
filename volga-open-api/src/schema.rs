@@ -206,6 +206,15 @@ impl OpenApiSchema {
     }
 
     /// Applies a constraint to this schema
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiSchema, SchemaConstraint};
+    ///
+    /// let schema = OpenApiSchema::string()
+    ///     .with_constraint(SchemaConstraint::MinSize(1))
+    ///     .with_constraint(SchemaConstraint::MaxSize(64));
+    /// ```
     pub fn with_constraint(mut self, constraint: SchemaConstraint) -> Self {
         self.apply_constraint(&constraint);
         self
@@ -403,12 +412,28 @@ impl OpenApiSchema {
     }
 
     /// Sets the title
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiSchema;
+    ///
+    /// let schema = OpenApiSchema::object().with_title("Order");
+    /// ```
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
         self
     }
 
     /// Sets the property schema
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiSchema;
+    ///
+    /// let schema = OpenApiSchema::object()
+    ///     .with_property("id", OpenApiSchema::integer())
+    ///     .with_property("item", OpenApiSchema::string());
+    /// ```
     pub fn with_property(mut self, name: impl Into<String>, schema: OpenApiSchema) -> Self {
         self.properties
             .get_or_insert_with(BTreeMap::new)
@@ -417,12 +442,28 @@ impl OpenApiSchema {
     }
 
     /// Sets the format
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiSchema;
+    ///
+    /// let schema = OpenApiSchema::string().with_format("date-time");
+    /// ```
     pub fn with_format(mut self, fmt: impl Into<String>) -> Self {
         self.format = Some(fmt.into());
         self
     }
 
     /// Sets the required fields for schema
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiSchema;
+    ///
+    /// let schema = OpenApiSchema::object()
+    ///     .with_property("id", OpenApiSchema::integer())
+    ///     .with_required(["id"]);
+    /// ```
     pub fn with_required<I, T>(mut self, required: I) -> Self
     where
         I: IntoIterator<Item = T>,

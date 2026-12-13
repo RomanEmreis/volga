@@ -1,4 +1,4 @@
-//! Macros for `OK 200` HTTP responses.
+//! Macros for `200 OK` HTTP responses.
 
 /// Creates a `200 OK` response.
 ///

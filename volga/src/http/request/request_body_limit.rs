@@ -75,6 +75,19 @@ impl<'a> Route<'a> {
     ///
     /// For a handler that streams the body and enforces a limit of its own. The limit of
     /// the route group the route belongs to and the application's no longer apply to it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, HttpRequest, ok};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_post("/uploads", |req: HttpRequest| async move {
+    ///     // stream `req.into_body()` and enforce a limit of your own
+    ///     ok!()
+    /// })
+    /// .without_body_limit();
+    /// ```
     pub fn without_body_limit(self) -> Self {
         self.body_limit_override(RequestBodyLimit::Disabled)
     }
@@ -144,6 +157,21 @@ impl<'a> RouteGroup<'a> {
     /// For routes that stream the body and enforce a limit of their own. Applies the way
     /// [`RouteGroup::with_body_limit`] does: a route or a nested group that set a limit of
     /// its own keeps it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, HttpRequest, ok};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.group("/uploads", |api| {
+    ///     api.without_body_limit();
+    ///     api.map_post("/", |req: HttpRequest| async move {
+    ///         // stream `req.into_body()` and enforce a limit of your own
+    ///         ok!()
+    ///     });
+    /// });
+    /// ```
     pub fn without_body_limit(&mut self) -> &mut Self {
         self.body_limit = Some(RequestBodyLimit::Disabled);
         self

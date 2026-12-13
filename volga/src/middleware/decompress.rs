@@ -112,6 +112,17 @@ impl_decompressor!(zstd, |reader| ZstdDecoder::new_for_http(reader));
 
 impl App {
     /// Configures limits for the decompression middleware.
+    ///
+    /// The closure starts from the limits already set; see [`DecompressionLimits`] for what
+    /// they bound and their defaults.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_decompression_limits(|limits| limits
+    ///     .with_max_decompressed(Limit::Limited(8 * 1024 * 1024)));
+    /// ```
     pub fn with_decompression_limits<F>(self, configure: F) -> Self
     where
         F: FnOnce(DecompressionLimits) -> DecompressionLimits,
@@ -139,21 +150,69 @@ impl App {
         self
     }
 
-    /// Registers a middleware that applies a default decompression algorithm
+    /// Registers a middleware that decompresses the request bodies of every route.
+    ///
+    /// A body sent with a `Content-Encoding` volga can decode (`brotli`, `gzip`, `deflate` or `zstd`, as the `decompression-*` features enable them) is
+    /// decompressed as the handler reads it, within the
+    /// [decompression limits](App::with_decompression_limits). Another encoding is answered
+    /// `415 Unsupported Media Type`, with the encodings there are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Json, ok};
+    ///
+    /// let mut app = App::new();
+    /// app.use_decompression();
+    ///
+    /// app.map_post("/upload", |Json(body): Json<String>| async move { ok!(body) });
+    /// ```
     pub fn use_decompression(&mut self) -> &mut Self {
         self.wrap(make_decompression_fn)
     }
 }
 
 impl<'a> RouteGroup<'a> {
-    /// Registers a middleware that applies a default decompression algorithm for this group of routes
+    /// Registers a middleware that decompresses the request bodies of every route of this
+    /// group.
+    ///
+    /// A body sent with a `Content-Encoding` volga can decode (`brotli`, `gzip`, `deflate` or `zstd`, as the `decompression-*` features enable them) is
+    /// decompressed as the handler reads it, within the
+    /// [decompression limits](App::with_decompression_limits). Another encoding is answered
+    /// `415 Unsupported Media Type`, with the encodings there are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Json, ok};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.group("/uploads", |api| {
+    ///     api.with_decompression();
+    ///     api.map_post("/", |Json(body): Json<String>| async move { ok!(body) });
+    /// });
+    /// ```
     pub fn with_decompression(&mut self) -> &mut Self {
         self.attach(make_decompression_fn)
     }
 }
 
 impl<'a> Route<'a> {
-    /// Registers a middleware that applies a default decompression algorithm for this route
+    /// Registers a middleware that decompresses the request body of this route.
+    ///
+    /// A body sent with a `Content-Encoding` volga can decode (`brotli`, `gzip`, `deflate` or `zstd`, as the `decompression-*` features enable them) is
+    /// decompressed as the handler reads it, within the
+    /// [decompression limits](App::with_decompression_limits). Another encoding is answered
+    /// `415 Unsupported Media Type`, with the encodings there are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Json, ok};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_post("/upload", |Json(body): Json<String>| async move { ok!(body) })
+    ///     .with_decompression();
+    /// ```
     pub fn with_decompression(self) -> Self {
         self.wrap(make_decompression_fn)
     }

@@ -110,6 +110,13 @@ impl FilterResult {
     /// as it is, with its status, its instance and the response attached with
     /// [`Error::with_response`], and any other type through [`IntoError`] - a string or a
     /// `Box<dyn std::error::Error + Send + Sync>` with `400 Bad Request`.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::http::{FilterResult, StatusCode};
+    ///
+    /// let result = FilterResult::ok().with_error((StatusCode::FORBIDDEN, "not on the list"));
+    /// ```
     #[inline]
     pub fn with_error<E>(self, error: E) -> Self
     where

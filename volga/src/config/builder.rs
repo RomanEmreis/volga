@@ -77,6 +77,13 @@ impl ConfigBuilder {
     /// Sets the config file path.
     ///
     /// Supported formats: `.toml`, `.json` (detected by file extension).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_config(|cfg| cfg.with_file("config/app.toml"));
+    /// ```
     pub fn with_file(mut self, path: impl AsRef<Path>) -> Self {
         self.file_path = Some(path.as_ref().into());
         self
@@ -85,6 +92,23 @@ impl ConfigBuilder {
     /// Binds a config section to type `T`.
     ///
     /// Produces a startup error if the section is absent or malformed.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use serde::Deserialize;
+    /// use volga::{App, Config, ok};
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Database {
+    ///     url: String,
+    /// }
+    ///
+    /// let mut app = App::new().with_config(|cfg| cfg
+    ///     .with_file("app_config.toml")
+    ///     .bind_section::<Database>("database"));
+    ///
+    /// app.map_get("/db", |db: Config<Database>| async move { ok!("{}", db.url) });
+    /// ```
     pub fn bind_section<T>(mut self, key: impl Into<String>) -> Self
     where
         T: DeserializeOwned + Send + Sync + 'static,
@@ -99,6 +123,25 @@ impl ConfigBuilder {
     /// Binds an optional config section to type `T`.
     ///
     /// If the section is absent, `Option<Config<T>>` extracts as `None`.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use serde::Deserialize;
+    /// use volga::{App, Config, ok};
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Banner {
+    ///     text: String,
+    /// }
+    ///
+    /// let mut app = App::new().with_config(|cfg| cfg
+    ///     .with_file("app_config.toml")
+    ///     .bind_section_optional::<Banner>("banner"));
+    ///
+    /// app.map_get("/banner", |banner: Option<Config<Banner>>| async move {
+    ///     ok!("{}", banner.map(|b| b.text.clone()).unwrap_or_default())
+    /// });
+    /// ```
     pub fn bind_section_optional<T>(mut self, key: impl Into<String>) -> Self
     where
         T: DeserializeOwned + Send + Sync + 'static,

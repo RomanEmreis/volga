@@ -26,6 +26,21 @@ pub const WELL_KNOWN_PROTECTED_RESOURCE: &str = "/.well-known/oauth-protected-re
 /// Also covers the OpenID Connect Discovery document, which shares this
 /// format; OIDC-specific and other extension fields are preserved in
 /// [`additional_fields`](Self::additional_fields).
+///
+/// # Example
+/// ```
+/// use volga_oauth_core::AuthorizationServerMetadata;
+///
+/// let metadata = AuthorizationServerMetadata::new("https://auth.example.com")
+///     .with_authorization_endpoint("https://auth.example.com/authorize")
+///     .with_token_endpoint("https://auth.example.com/token")
+///     .with_jwks_uri("https://auth.example.com/jwks.json")
+///     .with_code_challenge_methods(["S256"]);
+///
+/// let json = serde_json::to_value(&metadata).unwrap();
+/// assert_eq!(json["issuer"], "https://auth.example.com");
+/// assert_eq!(json["response_types_supported"][0], "code");
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizationServerMetadata {
     /// The authorization server's issuer identifier URL
@@ -443,6 +458,20 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// OAuth 2.0 Protected Resource Metadata per RFC 9728 Section 2
+///
+/// # Example
+/// ```
+/// use volga_oauth_core::ProtectedResourceMetadata;
+///
+/// let metadata = ProtectedResourceMetadata::new("https://api.example.com")
+///     .with_authorization_servers(["https://auth.example.com"])
+///     .with_scopes(["orders:read", "orders:write"])
+///     .with_bearer_methods(["header"]);
+///
+/// let json = serde_json::to_value(&metadata).unwrap();
+/// assert_eq!(json["resource"], "https://api.example.com");
+/// assert_eq!(json["authorization_servers"][0], "https://auth.example.com");
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProtectedResourceMetadata {
     /// The protected resource's resource identifier URL

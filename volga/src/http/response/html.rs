@@ -1,6 +1,6 @@
 //! Macros for HTML responses
 
-/// Produces `OK 200` response with HTML body
+/// Produces a `200 OK` response with HTML body
 ///
 /// # Examples
 /// ## Default usage
@@ -38,7 +38,7 @@ macro_rules! html {
     };
 }
 
-/// Produces `OK 200` response with HTML file body
+/// Produces a `200 OK` response with HTML file body
 ///
 /// # Examples
 /// ## Default usage

@@ -23,9 +23,8 @@ use crate::http::endpoints::{
     route::{PathArg, PathArgs},
 };
 
-/// `Path<T>` extracts route parameters into a positional tuple `T`, or into a single
-/// [`FromPathArg`] type on a route declaring one parameter, without consuming the
-/// underlying path arguments.
+/// Extracts route parameters into a positional tuple `T`, or into a single [`FromPathArg`]
+/// type on a route declaring one parameter.
 ///
 /// A value is percent-decoded: `%20` is read as a space and `%2F` as a `/`, while a `+`
 /// is read as it is written.
@@ -33,9 +32,6 @@ use crate::http::endpoints::{
 /// A handler taking it on a route declaring fewer parameters than `T` reads - or, for a
 /// single type, any number but one - panics where it is mapped. See
 /// [Path parameters](crate::app::router#path-parameters).
-///
-/// This extractor operates on a snapshot of the matched path arguments.
-/// The original path state remains available to other extractors.
 ///
 /// **Warning:** This extractor must not be mixed with [`NamedPath<T>`] or
 /// positional path parameters (e.g. `x: i32`) within the same handler.
@@ -59,9 +55,6 @@ pub struct Path<T>(pub T);
 ///
 /// A value is percent-decoded, as it is for [`Path<T>`]: `%20` is read as a space and
 /// `%2F` as a `/`. A `+` or an `&` is read as it is written.
-///
-/// This extractor operates on a snapshot of the matched path arguments.
-/// The original path state remains available to other extractors.
 ///
 /// **Warning:** This extractor must not be mixed with [`Path<T>`] or
 /// positional path parameters (e.g. `x: i32`) within the same handler.

@@ -6,30 +6,31 @@ use tokio_util::sync::CancellationToken as TokioCancellationToken;
 use crate::error::Error;
 use crate::http::{FromRequestHead, RequestHead, endpoints::args::sealed::PathAccess};
 
-/// See [`tokio_util::sync::CancellationToken`] for more details.
+/// The request's cancellation token, taken by a handler or middleware. See [`TokenGuard`] for
+/// when it is cancelled.
 pub type CancellationToken = TokenGuard;
 
-/// Wraps the [`tokio_util::sync::CancellationToken`]
+/// The request's cancellation token: a [`tokio_util::sync::CancellationToken`] as an extractor.
 ///
-/// The request's token is cancelled when:
+/// It is cancelled when:
 ///
 /// - the client gives up on the request before it is answered - it closes the connection, or
 ///   over HTTP/2 resets the request's stream - which drops the handler's future;
 /// - the connection fails, or the shutdown timeout closes it.
 ///
+/// A shutdown that has just started does not cancel it: the requests in flight are still
+/// answered. See [`ShutdownHandle`](crate::ShutdownHandle) for that signal.
+///
 /// Once the request is answered, the token is left to its connection, so work a handler hands
 /// off with it, such as a spawned task, keeps running until the connection fails or closes on
-/// a shutdown timeout. A streamed response body whose client has gone is dropped, and what
-/// feeds it learns that through it: a stream built in the response stops with it, and a task
-/// sending to it through a channel sees the channel closed (`Sender::closed`). A shutdown that has just started does not cancel it either: the
-/// requests in flight are still answered. See [`ShutdownHandle`](crate::ShutdownHandle) for
-/// that signal.
+/// a shutdown timeout. A streamed response body whose client has gone is not signalled
+/// through the token: the body is dropped, so a stream built in the response stops with it,
+/// and a task sending to it through a channel sees the channel closed (`Sender::closed`).
 ///
 /// Each request has a token of its own, a child of its connection's, so a stream reset over
-/// HTTP/2 cancels that request alone. It is made the first time it is extracted, and a
-/// middleware and the handler extracting it in one request get the same one; a request that
-/// never extracts it makes none. Cancelling it from a handler notifies its clones and closes
-/// nothing.
+/// HTTP/2 cancels that request alone. A middleware and the handler extracting it in one
+/// request get the same token, and a request that never extracts it pays nothing for it.
+/// Cancelling it from a handler notifies its clones and closes nothing.
 ///
 /// # Example
 /// ```no_run

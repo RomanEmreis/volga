@@ -202,7 +202,7 @@ impl HttpBody {
         }
     }
 
-    /// Convert this body into a boxed representation.
+    /// Converts this body into a boxed representation.
     #[inline]
     pub fn into_boxed_http_body(self) -> Self {
         match self.inner {

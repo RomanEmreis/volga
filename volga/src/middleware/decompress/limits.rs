@@ -82,10 +82,8 @@ impl ExpansionRatio {
     /// `ratio` is a multiplier for `compressed_so_far`, and `slack_bytes` is an additional
     /// constant allowance.
     ///
-    /// # Panics / Validation
-    ///
-    /// This constructor does not validate inputs. Consider validating at the call site
-    /// (e.g. ratio must be > 0) if your API accepts user-provided values.
+    /// The values are taken as they are: a `ratio` of `0` allows `slack_bytes` of output and
+    /// no more.
     #[inline]
     pub fn new(ratio: usize, slack_bytes: usize) -> Self {
         debug_assert!(ratio > 0, "expansion ratio must be greater than zero");
@@ -143,6 +141,14 @@ impl DecompressionLimits {
     /// Sets the maximum allowed number of bytes produced by the decompressor.
     ///
     /// If set to `Unlimited`, the decompressed output cap is disabled.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_decompression_limits(|limits| limits
+    ///     .with_max_decompressed(Limit::Limited(8 * 1024 * 1024)));
+    /// ```
     #[inline]
     pub fn with_max_decompressed(mut self, limit: Limit<usize>) -> Self {
         warn_if_unlimited("decompression max_decompressed_bytes", limit);
@@ -153,6 +159,14 @@ impl DecompressionLimits {
     /// Sets the maximum allowed number of bytes consumed from the compressed input.
     ///
     /// If set to `Unlimited`, the compressed input cap is disabled.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_decompression_limits(|limits| limits
+    ///     .with_max_compressed(Limit::Limited(1024 * 1024)));
+    /// ```
     #[inline]
     pub fn with_max_compressed(mut self, limit: Limit<usize>) -> Self {
         warn_if_unlimited("decompression max_compressed_bytes", limit);
@@ -161,6 +175,14 @@ impl DecompressionLimits {
     }
 
     /// Enables the expansion ratio guard.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, middleware::decompress::ExpansionRatio};
+    ///
+    /// let app = App::new().with_decompression_limits(|limits| limits
+    ///     .with_max_expansion_ratio(ExpansionRatio::new(50, 256 * 1024)));
+    /// ```
     #[inline]
     pub fn with_max_expansion_ratio(mut self, ratio: ExpansionRatio) -> Self {
         self.max_expansion_ratio = Some(ratio);
@@ -168,6 +190,14 @@ impl DecompressionLimits {
     }
 
     /// Disables the expansion ratio guard.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_decompression_limits(|limits| limits
+    ///     .without_max_expansion_ratio());
+    /// ```
     #[inline]
     pub fn without_max_expansion_ratio(mut self) -> Self {
         self.max_expansion_ratio = None;

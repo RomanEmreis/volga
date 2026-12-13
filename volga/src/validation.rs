@@ -296,6 +296,14 @@ impl ValidationError {
     }
 
     /// Overrides the HTTP status code this error responds with
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{http::StatusCode, validation::ValidationError};
+    ///
+    /// let error = ValidationError::message("the order is closed")
+    ///     .with_status(StatusCode::CONFLICT);
+    /// ```
     #[inline]
     #[must_use]
     pub fn with_status(mut self, status: StatusCode) -> Self {

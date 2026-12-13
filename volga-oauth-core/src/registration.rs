@@ -18,6 +18,21 @@ use std::collections::HashMap;
 /// OIDC-specific fields - including localized variants such as
 /// `client_name#ja-JP` - are preserved in
 /// [`additional_fields`](Self::additional_fields).
+///
+/// # Example
+/// ```
+/// use volga_oauth_core::ClientMetadata;
+///
+/// let metadata = ClientMetadata::new()
+///     .with_client_name("Volga CLI")
+///     .with_redirect_uris(["http://127.0.0.1:8400/callback"])
+///     .with_application_type("native")
+///     .with_token_endpoint_auth_method("none");
+///
+/// let json = serde_json::to_value(&metadata).unwrap();
+/// assert_eq!(json["grant_types"][0], "authorization_code");
+/// assert_eq!(json["token_endpoint_auth_method"], "none");
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClientMetadata {
     /// Redirection URIs for redirect-based flows; REQUIRED for clients

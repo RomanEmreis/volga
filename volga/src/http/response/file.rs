@@ -1,6 +1,6 @@
 //! Macros for file responses
 
-/// Produces `OK 200` response with file body
+/// Produces a `200 OK` response with a file body
 ///
 /// The file name sets `Content-Type`, guessed from its extension, and
 /// `Content-Disposition: attachment`, built by [`ContentDisposition::attachment`]: the name

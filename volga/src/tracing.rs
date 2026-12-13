@@ -81,6 +81,13 @@ impl TracingConfig {
     /// Configures tracing to include the span id as an HTTP header
     ///
     /// Default: `false`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tracing(|tracing| tracing.with_header());
+    /// ```
     pub fn with_header(mut self) -> Self {
         self.include_header = true;
         self
@@ -89,6 +96,13 @@ impl TracingConfig {
     /// Configures tracing to exclude the span id as an HTTP header
     ///
     /// Default: `false`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tracing(|tracing| tracing.without_header());
+    /// ```
     pub fn without_header(mut self) -> Self {
         self.include_header = false;
         self
@@ -101,6 +115,15 @@ impl TracingConfig {
     /// # Panics
     ///
     /// Panics if `name` is not a valid HTTP header name.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tracing(|tracing| tracing
+    ///     .with_header()
+    ///     .with_header_name("x-span-id"));
+    /// ```
     pub fn with_header_name(mut self, name: impl AsRef<str>) -> Self {
         self.span_header_name =
             HeaderName::try_from(name.as_ref()).expect("invalid HTTP header name");
@@ -147,6 +170,13 @@ impl TracingConfig {
     /// Turns the slow poll warning off
     ///
     /// Default: no warning
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tracing(|tracing| tracing.without_slow_poll_warning());
+    /// ```
     pub fn without_slow_poll_warning(mut self) -> Self {
         self.slow_poll_warning = None;
         self
@@ -322,6 +352,13 @@ impl App {
     /// - include_header: `false`
     /// - span_header_name: `request-id`
     /// - slow_poll_warning: none
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, tracing::TracingConfig};
+    ///
+    /// let app = App::new().set_tracing(TracingConfig::new().with_header());
+    /// ```
     pub fn set_tracing(mut self, config: TracingConfig) -> Self {
         self.tracing_config = Some(config);
         self

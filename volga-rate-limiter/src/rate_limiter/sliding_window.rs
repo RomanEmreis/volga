@@ -213,6 +213,19 @@ impl SlidingWindowRateLimiter {
     /// # Panics
     ///
     /// Panics if `window_size` is less than 1 second.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// use volga_rate_limiter::{RateLimiter, SlidingWindowRateLimiter};
+    ///
+    /// let limiter = SlidingWindowRateLimiter::new(2, Duration::from_secs(3600));
+    /// let client = 42; // a client's partition key, such as a hashed IP
+    ///
+    /// assert!(limiter.check(client));
+    /// assert!(limiter.check(client));
+    /// assert!(!limiter.check(client));
+    /// ```
     #[inline]
     pub fn new(max_requests: u32, window_size: Duration) -> Self {
         Self::with_time_source(max_requests, window_size, SystemTimeSource)
@@ -284,6 +297,15 @@ impl<T: TimeSource, S: SlidingWindowStore> SlidingWindowRateLimiter<T, S> {
     ///
     /// Entries that have not been accessed for longer than this duration
     /// may be removed during subsequent `check` calls.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// use volga_rate_limiter::SlidingWindowRateLimiter;
+    ///
+    /// let mut limiter = SlidingWindowRateLimiter::new(100, Duration::from_secs(60));
+    /// limiter.set_eviction(Duration::from_secs(600));
+    /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
         self.eviction_grace_secs = eviction.as_secs();

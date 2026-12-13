@@ -289,6 +289,15 @@ impl OAuthClient {
     }
 
     /// Replaces the transport configuration
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga_oauth_client::{ClientConfig, OAuthClient};
+    ///
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_config(ClientConfig::new().with_timeout(Duration::from_secs(5)));
+    /// ```
     pub fn with_config(mut self, config: ClientConfig) -> Self {
         self.transport = Transport::new(config);
         self
@@ -296,6 +305,13 @@ impl OAuthClient {
 
     /// Makes this a confidential client authenticating to the token
     /// endpoint with `client_secret`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::OAuthClient;
+    ///
+    /// let client = OAuthClient::new("my-client").with_secret("s3cret");
+    /// ```
     pub fn with_secret(mut self, client_secret: impl Into<String>) -> Self {
         self.client_secret = Some(client_secret.into());
         self
@@ -308,6 +324,15 @@ impl OAuthClient {
     /// client then stays public. `ClientAuthMethod::PrivateKeyJwt` carries
     /// its own credential and applies on its own; prefer
     /// `with_private_key_jwt` for it (feature `private-key-jwt`).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{ClientAuthMethod, OAuthClient};
+    ///
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_secret("s3cret")
+    ///     .with_auth_method(ClientAuthMethod::Post);
+    /// ```
     pub fn with_auth_method(mut self, method: ClientAuthMethod) -> Self {
         self.auth_method = method;
         self
@@ -318,6 +343,17 @@ impl OAuthClient {
     ///
     /// Supersedes any [`with_secret`](Self::with_secret): the assertion is
     /// the credential, and no secret is sent alongside it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{ClientError, JwsAlgorithm, OAuthClient, PrivateKeyJwt};
+    ///
+    /// # fn run(pem: &[u8]) -> Result<(), ClientError> {
+    /// let key = PrivateKeyJwt::from_pem(pem, JwsAlgorithm::ES256)?;
+    /// let client = OAuthClient::new("my-client").with_private_key_jwt(key);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "private-key-jwt")]
     pub fn with_private_key_jwt(mut self, key: PrivateKeyJwt) -> Self {
         self.auth_method = ClientAuthMethod::PrivateKeyJwt(key);
@@ -364,6 +400,14 @@ impl OAuthClient {
     }
 
     /// Sets the `redirect_uri` sent in authorization and token requests
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::OAuthClient;
+    ///
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_redirect_uri("https://app.example.com/callback");
+    /// ```
     pub fn with_redirect_uri(mut self, redirect_uri: impl Into<String>) -> Self {
         self.redirect_uri = Some(redirect_uri.into());
         self
@@ -371,6 +415,15 @@ impl OAuthClient {
 
     /// Attaches a [`TokenStore`] enabling [`token`](Self::token) and
     /// [`store_tokens`](Self::store_tokens)
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use volga_oauth_client::{InMemoryTokenStore, OAuthClient};
+    ///
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_token_store(Arc::new(InMemoryTokenStore::new()));
+    /// ```
     pub fn with_token_store(mut self, store: Arc<dyn TokenStore>) -> Self {
         self.store = Some(store);
         self
@@ -819,6 +872,22 @@ pub struct AuthorizationRequestBuilder<'a> {
 
 impl AuthorizationRequestBuilder<'_> {
     /// Sets the requested scopes, joined into the `scope` parameter
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient};
+    ///
+    /// # fn run(metadata: &AuthorizationServerMetadata) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_redirect_uri("https://app.example.com/callback");
+    ///
+    /// let request = client
+    ///     .authorization_request(metadata)
+    ///     .with_scopes(["openid", "profile"])
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -830,6 +899,22 @@ impl AuthorizationRequestBuilder<'_> {
 
     /// Adds a resource indicator (RFC 8707), repeatable; it is also sent
     /// with the token request by [`OAuthClient::exchange_code`]
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient};
+    ///
+    /// # fn run(metadata: &AuthorizationServerMetadata) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_redirect_uri("https://app.example.com/callback");
+    ///
+    /// let request = client
+    ///     .authorization_request(metadata)
+    ///     .with_resource("https://api.example.com")
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_resource(mut self, resource: impl Into<String>) -> Self {
         self.resources.push(resource.into());
         self
@@ -837,6 +922,22 @@ impl AuthorizationRequestBuilder<'_> {
 
     /// Overrides the `state` parameter; a random value is generated when
     /// not set
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient};
+    ///
+    /// # fn run(metadata: &AuthorizationServerMetadata) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_redirect_uri("https://app.example.com/callback");
+    ///
+    /// let request = client
+    ///     .authorization_request(metadata)
+    ///     .with_state("a-value-the-session-keeps")
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_state(mut self, state: impl Into<String>) -> Self {
         self.state = Some(state.into());
         self
@@ -844,6 +945,22 @@ impl AuthorizationRequestBuilder<'_> {
 
     /// Adds an extra query parameter (e.g. the OIDC `nonce` or `prompt`),
     /// repeatable
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient};
+    ///
+    /// # fn run(metadata: &AuthorizationServerMetadata) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("my-client")
+    ///     .with_redirect_uri("https://app.example.com/callback");
+    ///
+    /// let request = client
+    ///     .authorization_request(metadata)
+    ///     .with_param("prompt", "login")
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_param(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra.push((name.into(), value.into()));
         self

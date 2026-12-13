@@ -122,12 +122,8 @@ impl BearerAuthConfig {
     /// ```
     ///
     /// # Panics
-    /// Panics on an [`Algorithm`] this build cannot map onto its JWT
-    /// backend - every variant that exists today maps, so this reports a
-    /// volga bug rather than anything a caller can do wrong. It fails here
-    /// instead of enabling some other algorithm, which would leave the
-    /// requested one disabled while tokens were verified under a policy
-    /// nobody asked for.
+    /// Panics if volga's JWT backend does not support `alg`. Every [`Algorithm`]
+    /// variant is supported today, so a panic here is a bug in volga.
     pub fn with_alg(mut self, alg: Algorithm) -> Self {
         let jwt_alg: jsonwebtoken::Algorithm = crate::auth::algorithm::to_jwt(alg);
         if !self.alg_configured {
@@ -288,6 +284,16 @@ impl BearerAuthConfig {
     ///
     /// If no audience is configured, this setting has no effect - `aud`
     /// is not validated at all.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_bearer_auth(|auth| auth
+    ///         .with_aud(["https://api.example.com"])
+    ///         .with_strict_aud());
+    /// ```
     pub fn with_strict_aud(mut self) -> Self {
         self.strict_aud = Some(true);
         self.apply_aud_required();
@@ -302,6 +308,16 @@ impl BearerAuthConfig {
     /// auto-required-`aud` behavior once audiences are added.
     ///
     /// See [`with_strict_aud`](Self::with_strict_aud) for details.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_bearer_auth(|auth| auth
+    ///         .with_aud(["https://api.example.com"])
+    ///         .without_strict_aud());
+    /// ```
     pub fn without_strict_aud(mut self) -> Self {
         self.strict_aud = Some(false);
         self.apply_aud_required();
@@ -314,6 +330,14 @@ impl BearerAuthConfig {
     /// previously configured audiences) and `aud` is required in tokens.
     /// This is a semantic companion to [`with_aud`](Self::with_aud) that
     /// also records the URI as a resource for metadata/diagnostic purposes.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_bearer_auth(|auth| auth.with_resource("https://api.example.com"));
+    /// ```
     pub fn with_resource<U: Into<String>>(mut self, uri: U) -> Self {
         let uri = uri.into();
         self.resources.push(uri.clone());
@@ -330,6 +354,14 @@ impl BearerAuthConfig {
     /// All URIs are appended to the existing audience set and `aud` is
     /// required in tokens. An empty iterator is a no-op (no audience
     /// constraint or claim requirement is applied).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_bearer_auth(|auth| auth.with_resources(["https://api.example.com", "https://files.example.com"]));
+    /// ```
     pub fn with_resources<I, U>(mut self, uris: I) -> Self
     where
         I: IntoIterator<Item = U>,
@@ -356,6 +388,15 @@ impl BearerAuthConfig {
     /// serves it via [`App::use_oauth_resource_metadata`](crate::App::use_oauth_resource_metadata),
     /// the URL is derived automatically and this setting is only needed to
     /// override it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_bearer_auth(|auth| auth
+    ///         .with_resource_metadata_url("https://api.example.com/.well-known/oauth-protected-resource"));
+    /// ```
     pub fn with_resource_metadata_url<U: Into<String>>(mut self, url: U) -> Self {
         self.resource_metadata_url = Some(url.into());
         self

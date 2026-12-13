@@ -191,6 +191,18 @@ impl GcraRateLimiter {
     /// - `rate_per_second` is not finite (`NaN` or +/-infinity).
     /// - `rate_per_second` is not positive (`<= 0.0`).
     /// - `burst` is `0` (must be at least `1`).
+    ///
+    /// # Example
+    /// ```
+    /// use volga_rate_limiter::{RateLimiter, GcraRateLimiter};
+    ///
+    /// let limiter = GcraRateLimiter::new(0.1, 2);
+    /// let client = 42; // a client's partition key, such as a hashed IP
+    ///
+    /// assert!(limiter.check(client));
+    /// assert!(limiter.check(client));
+    /// assert!(!limiter.check(client));
+    /// ```
     #[inline]
     pub fn new(rate_per_second: f64, burst: u32) -> Self {
         Self::with_time_source(rate_per_second, burst, SystemTimeSource)
@@ -268,6 +280,15 @@ impl<T: TimeSource, S: GcraStore> GcraRateLimiter<T, S> {
     ///
     /// Entries that have not been accessed for longer than this duration
     /// may be removed during subsequent `check` calls.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// use volga_rate_limiter::GcraRateLimiter;
+    ///
+    /// let mut limiter = GcraRateLimiter::new(10.0, 20);
+    /// limiter.set_eviction(Duration::from_secs(600));
+    /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
         self.eviction_grace_us = eviction.as_micros().try_into().unwrap_or(u64::MAX);

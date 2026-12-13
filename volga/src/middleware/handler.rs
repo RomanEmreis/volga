@@ -77,9 +77,8 @@ impl Future for Next {
 impl Next {
     /// Creates a new [`Next`].
     ///
-    /// The inner future is created lazily: `next(ctx)` is not called until
-    /// this future is first polled. This avoids a heap allocation when the
-    /// middleware exits early without awaiting `next`.
+    /// `next(ctx)` is not called until this future is first polled, so a middleware that
+    /// returns early without awaiting it starts nothing further down the pipeline.
     pub fn new(ctx: HttpContext, next: NextFn) -> Self {
         Self {
             state: Some(NextState::Pending(ctx, next)),

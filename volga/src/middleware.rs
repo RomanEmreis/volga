@@ -166,8 +166,7 @@ impl App {
     /// Unlike [`wrap`](Self::wrap), which is optimized for inline closures,
     /// `attach` is intended for reusable and parameterized middleware types.
     ///
-    /// This allows defining middleware as structs with configuration and state,
-    /// similar to middleware patterns found in other ecosystems.
+    /// It takes middleware defined as a struct with configuration and state.
     ///
     /// # Parameterized middleware
     /// ```no_run
@@ -226,9 +225,11 @@ impl App {
         self
     }
 
-    /// Adds a filter middleware handler for a request pipeline that would return
-    /// either `bool`, [`Result`] or [`FilterResult`](crate::http::FilterResult)
-    /// and breaks the middleware chain if it's a `false` or [`Err`] values
+    /// Adds a filter that lets a request through or stops it.
+    ///
+    /// The closure takes extractors and returns `bool`, [`Result`] or
+    /// [`FilterResult`](crate::http::FilterResult); `false` or an [`Err`] stops the request
+    /// before the next stage of the pipeline.
     ///
     /// The `Err` takes what a handler's does: an [`Error`](crate::error::Error), or any type
     /// implementing [`IntoError`](crate::error::IntoError). A request the filter stops goes to
@@ -436,11 +437,13 @@ impl App {
         self
     }
 
-    /// Adds a middleware that can take any parameters that implement [`FromRequestRef`]
-    /// and the reference to the [`Next`] future; awaiting this `next` calls
-    /// the next middleware in the pipeline
+    /// Adds a middleware that takes extractors and the [`Next`] future.
     ///
-    /// Unlike the [`wrap`](Self::wrap), this method doesn't provide direct access to the [`HttpRequest`](crate::http::HttpRequest) and [`HttpBody`](crate::http::HttpBody)
+    /// The extractors are anything implementing [`FromRequestRef`]; awaiting `next` runs the
+    /// rest of the pipeline and gives its response.
+    ///
+    /// Unlike [`wrap`](Self::wrap), it has no direct access to the
+    /// [`HttpRequest`](crate::http::HttpRequest) and its [`HttpBody`](crate::http::HttpBody).
     ///
     /// # Example
     /// ```no_run
@@ -507,8 +510,7 @@ impl<'a> Route<'a> {
     /// Unlike [`wrap`](Self::wrap), which is optimized for inline closures,
     /// `attach` is intended for reusable and parameterized middleware types.
     ///
-    /// This allows defining middleware as structs with configuration and state,
-    /// similar to middleware patterns found in other ecosystems.
+    /// It takes middleware defined as a struct with configuration and state.
     ///
     /// # Parameterized middleware
     /// ```no_run
@@ -570,9 +572,11 @@ impl<'a> Route<'a> {
         self.map_middleware(make_fn(middleware))
     }
 
-    /// Adds a filter middleware handler for this route that would return
-    /// either `bool`, [`Result`] or [`FilterResult`](crate::http::FilterResult)
-    /// and breaks the middleware chain if it's a `false` or [`Err`] values
+    /// Adds a filter that lets a request to this route through or stops it.
+    ///
+    /// The closure takes extractors and returns `bool`, [`Result`] or
+    /// [`FilterResult`](crate::http::FilterResult); `false` or an [`Err`] stops the request
+    /// before the route's handler and the rest of its middleware.
     ///
     /// The `Err` takes what a handler's does: an [`Error`](crate::error::Error), or any type
     /// implementing [`IntoError`](crate::error::IntoError). A request the filter stops goes to
@@ -776,11 +780,13 @@ impl<'a> Route<'a> {
         self.map_middleware(tap_req_fn)
     }
 
-    /// Adds a middleware for this route that can take any parameters that implement [`FromRequestRef`]
-    /// and the reference to the [`Next`] future; awaiting this `next` calls
-    /// the next middleware in the pipeline
+    /// Adds a middleware for this route that takes extractors and the [`Next`] future.
     ///
-    /// Unlike the [`wrap`](Self::wrap), this method doesn't provide direct access to the [`HttpRequest`](crate::http::HttpRequest) and [`HttpBody`](crate::http::HttpBody)
+    /// The extractors are anything implementing [`FromRequestRef`]; awaiting `next` runs the
+    /// rest of the route's pipeline and gives its response.
+    ///
+    /// Unlike [`wrap`](Self::wrap), it has no direct access to the
+    /// [`HttpRequest`](crate::http::HttpRequest) and its [`HttpBody`](crate::http::HttpBody).
     ///
     /// # Example
     /// ```no_run
@@ -879,8 +885,7 @@ impl<'a> RouteGroup<'a> {
     /// Unlike [`wrap`](Self::wrap), which is optimized for inline closures,
     /// `attach` is intended for reusable and parameterized middleware types.
     ///
-    /// This allows defining middleware as structs with configuration and state,
-    /// similar to middleware patterns found in other ecosystems.
+    /// It takes middleware defined as a struct with configuration and state.
     ///
     /// # Parameterized middleware
     /// ```no_run
@@ -945,9 +950,11 @@ impl<'a> RouteGroup<'a> {
         self
     }
 
-    /// Adds a filter middleware handler for a group of routes that would return
-    /// either `bool`, [`Result`] or [`FilterResult`](crate::http::FilterResult)
-    /// and breaks the middleware chain if it's a `false` or [`Err`] values
+    /// Adds a filter that lets a request to a route of this group through or stops it.
+    ///
+    /// The closure takes extractors and returns `bool`, [`Result`] or
+    /// [`FilterResult`](crate::http::FilterResult); `false` or an [`Err`] stops the request
+    /// before the route and the rest of the group's middleware.
     ///
     /// The `Err` takes what a handler's does: an [`Error`](crate::error::Error), or any type
     /// implementing [`IntoError`](crate::error::IntoError). A request the filter stops goes to
@@ -1168,11 +1175,14 @@ impl<'a> RouteGroup<'a> {
         self
     }
 
-    /// Adds middleware for this group of routes that can take any parameters that implement [`FromRequestRef`]
-    /// and the reference to the [`Next`] future; awaiting this `next` calls
-    /// the next middleware in the pipeline
+    /// Adds a middleware for every route of this group that takes extractors and the [`Next`]
+    /// future.
     ///
-    /// Unlike the [`wrap`](Self::wrap), this method doesn't provide direct access to the [`HttpRequest`](crate::http::HttpRequest) and [`HttpBody`](crate::http::HttpBody)
+    /// The extractors are anything implementing [`FromRequestRef`]; awaiting `next` runs the
+    /// rest of the pipeline and gives its response.
+    ///
+    /// Unlike [`wrap`](Self::wrap), it has no direct access to the
+    /// [`HttpRequest`](crate::http::HttpRequest) and its [`HttpBody`](crate::http::HttpBody).
     ///
     /// # Example
     /// ```no_run

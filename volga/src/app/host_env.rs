@@ -230,8 +230,7 @@ impl HostEnv {
     /// comes from, which is every file but the index and the fallback one.
     ///
     /// Default: [`ETagSource::Metadata`] - such a file is served `immutable`, so a client
-    /// never revalidates it and the tag is never consulted. Deriving it from the file's
-    /// bytes would read every asset once per deploy to answer a question nothing asks.
+    /// never revalidates it and the tag is never consulted.
     ///
     /// Narrow [`CacheControl::ASSET`] with [`with_asset_cache_control`] and these files
     /// start revalidating, at which point [`ETagSource::Content`] is what makes the answer
@@ -278,6 +277,16 @@ impl HostEnv {
     /// Enables showing a list of files when root "/static" is requested
     ///
     /// Default: `false`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let mut app = App::new()
+    ///     .with_host_env(|env| env.with_files_listing());
+    ///
+    /// app.use_static_files();
+    /// ```
     pub fn with_files_listing(mut self) -> Self {
         warn_if_listing_enabled_in_release();
 
@@ -373,6 +382,18 @@ impl App {
     /// Defaults:
     /// - content_root: `/static`
     /// - index_path: `index.html`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let mut app = App::new()
+    ///     .with_host_env(|env| env
+    ///         .with_content_root("wwwroot")
+    ///         .with_fallback_file("index.html"));
+    ///
+    /// app.use_static_files();
+    /// ```
     pub fn with_host_env<T>(mut self, config: T) -> Self
     where
         T: FnOnce(HostEnv) -> HostEnv,
@@ -386,6 +407,16 @@ impl App {
     /// Defaults:
     /// - content_root: `/static`
     /// - index_path: `index.html`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, app::HostEnv};
+    ///
+    /// let mut app = App::new()
+    ///     .set_host_env(HostEnv::new("wwwroot"));
+    ///
+    /// app.use_static_files();
+    /// ```
     pub fn set_host_env(mut self, env: HostEnv) -> Self {
         self.host_env = env;
         self

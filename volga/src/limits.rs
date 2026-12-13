@@ -57,12 +57,6 @@ mod http2;
 
 /// Represents a configurable resource limit.
 ///
-/// This enum is used throughout the framework to explicitly express
-/// whether a limit:
-/// - uses the framework default,
-/// - is explicitly bounded,
-/// - or is fully disabled.
-///
 /// # Variants
 ///
 /// - [`Limit::Default`] - Uses the framework or transport default (recommended).
@@ -71,6 +65,15 @@ mod http2;
 ///
 /// **Warning:** Disabling limits may expose the server to resource exhaustion and
 /// should only be done in trusted environments.
+///
+/// # Example
+/// ```no_run
+/// use volga::{App, Limit};
+///
+/// let app = App::new()
+///     .with_body_limit(Limit::Limited(1024 * 1024))
+///     .with_max_connections(Limit::Unlimited);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit<T> {
     /// Use the framework or transport default.

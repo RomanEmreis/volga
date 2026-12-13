@@ -172,12 +172,26 @@ impl OpenApiRouteConfig {
     }
 
     /// Adds a tag to the operation.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default().with_tag("orders");
+    /// ```
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tags.push(tag.into());
         self
     }
 
     /// Adds multiple tags to the operation.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default().with_tags(["orders", "admin"]);
+    /// ```
     pub fn with_tags<I, T>(mut self, tags: I) -> Self
     where
         I: IntoIterator<Item = T>,
@@ -188,12 +202,26 @@ impl OpenApiRouteConfig {
     }
 
     /// Binds the operation with a document
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default().with_doc("admin");
+    /// ```
     pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
         self.docs.get_or_insert_with(Vec::new).push(doc.into());
         self
     }
 
     /// Binds the operation with documents
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default().with_docs(["public", "admin"]);
+    /// ```
     pub fn with_docs<I, S>(mut self, docs: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -206,18 +234,40 @@ impl OpenApiRouteConfig {
     }
 
     /// Sets the operation summary.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default().with_summary("Lists the orders of the current user");
+    /// ```
     pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
         self.summary = Some(summary.into());
         self
     }
 
     /// Sets the operation description.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default()
+    ///     .with_description("Orders are listed newest first, 50 to a page.");
+    /// ```
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
     /// Sets the operation id.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiRouteConfig;
+    ///
+    /// let route = OpenApiRouteConfig::default().with_operation_id("listOrders");
+    /// ```
     pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
         self.operation_id = Some(operation_id.into());
         self
@@ -227,6 +277,18 @@ impl OpenApiRouteConfig {
     ///
     /// This is how a body whose fields cannot be inferred is described - see
     /// [`UndescribedInput`].
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiRouteConfig, OpenApiSchema};
+    ///
+    /// let route = OpenApiRouteConfig::default().with_request_schema(
+    ///     OpenApiSchema::object()
+    ///         .with_property("item", OpenApiSchema::string())
+    ///         .with_property("quantity", OpenApiSchema::integer())
+    ///         .with_required(["item"]),
+    /// );
+    /// ```
     pub fn with_request_schema(mut self, schema: OpenApiSchema) -> Self {
         self.request_schema = Some(schema);
         self.undescribed
@@ -241,6 +303,17 @@ impl OpenApiRouteConfig {
     /// This is how a query whose fields cannot be inferred is described - see
     /// [`UndescribedInput`]. A parameter this operation already describes under the same
     /// name is replaced.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiRouteConfig, OpenApiSchema};
+    ///
+    /// let route = OpenApiRouteConfig::default().with_query_schema(
+    ///     OpenApiSchema::object()
+    ///         .with_property("page", OpenApiSchema::integer())
+    ///         .with_property("q", OpenApiSchema::string()),
+    /// );
+    /// ```
     pub fn with_query_schema(mut self, schema: OpenApiSchema) -> Self {
         self.undescribed
             .retain(|input| input.kind != InputKind::QueryParameters);
@@ -248,6 +321,15 @@ impl OpenApiRouteConfig {
     }
 
     /// Sets the response schema for this operation.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiRouteConfig, OpenApiSchema};
+    ///
+    /// let route = OpenApiRouteConfig::default()
+    ///     .with_response_schema(200, OpenApiSchema::array(OpenApiSchema::reference("Order")))
+    ///     .with_response_schema(404, OpenApiSchema::object());
+    /// ```
     pub fn with_response_schema(
         mut self,
         status: impl IntoStatusCode,

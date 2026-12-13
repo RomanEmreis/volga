@@ -247,6 +247,18 @@ impl TokenBucketRateLimiter {
     ///
     /// A `refill_rate` of `0.0` is **valid** - it means a one-time burst up to
     /// `capacity` with no subsequent refill.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_rate_limiter::{RateLimiter, TokenBucketRateLimiter};
+    ///
+    /// let limiter = TokenBucketRateLimiter::new(2, 0.1);
+    /// let client = 42; // a client's partition key, such as a hashed IP
+    ///
+    /// assert!(limiter.check(client));
+    /// assert!(limiter.check(client));
+    /// assert!(!limiter.check(client));
+    /// ```
     #[inline]
     pub fn new(capacity: u64, refill_rate: f64) -> Self {
         Self::with_time_source(capacity, refill_rate, SystemTimeSource)
@@ -326,6 +338,15 @@ impl<T: TimeSource, S: TokenBucketStore> TokenBucketRateLimiter<T, S> {
     ///
     /// Entries that have not been accessed for longer than this duration
     /// may be removed during subsequent `check` calls.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// use volga_rate_limiter::TokenBucketRateLimiter;
+    ///
+    /// let mut limiter = TokenBucketRateLimiter::new(100, 10.0);
+    /// limiter.set_eviction(Duration::from_secs(600));
+    /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
         self.eviction_grace_us = eviction.as_micros().try_into().unwrap_or(u64::MAX);

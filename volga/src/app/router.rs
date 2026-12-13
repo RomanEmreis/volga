@@ -1095,9 +1095,33 @@ impl<'a> RouteGroup<'a> {
         }
     }
 
-    /// Maps a request handler that matches the given HTTP `method` for the specified pattern.
+    /// Adds a request handler that matches the given HTTP `method` for the specified pattern,
+    /// under this group's prefix.
     ///
-    /// See [`App::map`] for more details.
+    /// The generic counterpart to [`map_get`](Self::map_get) and friends, for a method known
+    /// only at runtime or a non-standard verb. `method` accepts a typed [`Method`] or a string
+    /// (e.g. `"QUERY"`), and `pattern` a `&str` or a [`String`]. The group's middleware, CORS
+    /// policy and OpenAPI configuration apply to the route.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use volga::{App, ok};
+    /// use volga::http::Method;
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.group("/api", |api| {
+    ///     api.map(Method::GET, "/hello", || async { ok!("Hello World!") });
+    ///     api.map("QUERY", "/search", || async { ok!("search, result...") });
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    /// if `method` cannot be converted into a valid [`Method`], or if the group's prefix joined
+    /// with `pattern` is a second name for a route already mapped for `method` - see
+    /// [Ambiguous routes](crate::app::router#ambiguous-routes) - or if the handler reads path
+    /// parameters that path does not declare - see
+    /// [Path parameters](crate::app::router#path-parameters).
     pub fn map<V, P, F, R, Args, M>(&mut self, method: V, pattern: P, handler: F) -> Route<'_>
     where
         V: TryInto<Method>,
@@ -1238,7 +1262,7 @@ impl<'a> RouteGroup<'a> {
 }
 
 macro_rules! define_route_group_methods {
-    ($(($fn_name:ident, $http_method:expr))*) => {
+    ($(($fn_name:ident, $http_method:expr, $verb:literal))*) => {
         impl<'a> RouteGroup<'a> {
             fn new(app: &'a mut App, prefix: &str) -> Self {
                 RouteGroup {
@@ -1261,7 +1285,29 @@ macro_rules! define_route_group_methods {
             }
 
             $(
-            #[doc = concat!("See [`App::", stringify!($fn_name), "`] for more details.")]
+            #[doc = concat!("Adds a request handler that matches HTTP ", $verb, " requests for the specified pattern, under this group's prefix.")]
+            #[doc = ""]
+            #[doc = "The group's middleware, CORS policy and OpenAPI configuration apply to the route."]
+            #[doc = ""]
+            #[doc = "# Examples"]
+            #[doc = "```no_run"]
+            #[doc = "use volga::{App, ok};"]
+            #[doc = ""]
+            #[doc = "let mut app = App::new();"]
+            #[doc = ""]
+            #[doc = "app.group(\"/users\", |api| {"]
+            #[doc = concat!("    api.", stringify!($fn_name), "(\"/{id}\", |id: u32| async move {")]
+            #[doc = "        ok!(\"user {}\", id)"]
+            #[doc = "    });"]
+            #[doc = "});"]
+            #[doc = "```"]
+            #[doc = ""]
+            #[doc = "# Panics"]
+            #[doc = "if the group's prefix joined with `pattern` is a second name for a route already mapped"]
+            #[doc = "for this verb, or for the `GET` that a `HEAD` answers - see"]
+            #[doc = "[Ambiguous routes](crate::app::router#ambiguous-routes) - or if the handler reads path"]
+            #[doc = "parameters that path does not declare - see"]
+            #[doc = "[Path parameters](crate::app::router#path-parameters)."]
             pub fn $fn_name<F, R, Args, M>(&mut self, pattern: &str, handler: F) -> Route<'_>
             where
                 F: GenericHandler<Args, M, Output = R>,
@@ -1281,16 +1327,16 @@ macro_rules! define_route_group_methods {
 }
 
 define_route_group_methods! {
-    (map_get, Method::GET)
-    (map_post, Method::POST)
-    (map_put, Method::PUT)
-    (map_patch, Method::PATCH)
-    (map_delete, Method::DELETE)
-    (map_head, Method::HEAD)
-    (map_options, Method::OPTIONS)
-    (map_trace, Method::TRACE)
-    (map_connect, Method::CONNECT)
-    (map_query, Method::from_bytes(QUERY).expect("invalid QUERY verb"))
+    (map_get, Method::GET, "GET")
+    (map_post, Method::POST, "POST")
+    (map_put, Method::PUT, "PUT")
+    (map_patch, Method::PATCH, "PATCH")
+    (map_delete, Method::DELETE, "DELETE")
+    (map_head, Method::HEAD, "HEAD")
+    (map_options, Method::OPTIONS, "OPTIONS")
+    (map_trace, Method::TRACE, "TRACE")
+    (map_connect, Method::CONNECT, "CONNECT")
+    (map_query, Method::from_bytes(QUERY).expect("invalid QUERY verb"), "QUERY")
 }
 
 #[cfg(test)]

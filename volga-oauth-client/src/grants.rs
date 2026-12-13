@@ -291,6 +291,23 @@ macro_rules! token_request_builder {
 
 /// A client credentials request, created by
 /// [`OAuthClient::client_credentials`]
+///
+/// # Example
+/// ```no_run
+/// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient};
+///
+/// # async fn run(metadata: &AuthorizationServerMetadata) -> Result<(), ClientError> {
+/// let client = OAuthClient::new("my-service").with_secret("s3cret");
+///
+/// let tokens = client
+///     .client_credentials(metadata)
+///     .with_scopes(["inventory:read"])
+///     .with_resource("https://api.example.com")
+///     .send()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[must_use = "a token request does nothing until `send` is awaited"]
 pub struct ClientCredentialsRequest<'a> {
     request: TokenRequest<'a>,
@@ -375,6 +392,22 @@ impl ClientCredentialsRequest<'_> {
 }
 
 /// A JWT bearer grant request, created by [`OAuthClient::jwt_bearer`]
+///
+/// # Example
+/// ```no_run
+/// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient};
+///
+/// # async fn run(metadata: &AuthorizationServerMetadata, workload_jwt: &str) -> Result<(), ClientError> {
+/// let client = OAuthClient::new("my-workload");
+///
+/// let tokens = client
+///     .jwt_bearer(metadata, workload_jwt)
+///     .with_scopes(["inventory:read"])
+///     .send()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[must_use = "a token request does nothing until `send` is awaited"]
 pub struct JwtBearerRequest<'a> {
     request: TokenRequest<'a>,
@@ -395,6 +428,22 @@ impl JwtBearerRequest<'_> {
 }
 
 /// A token exchange request, created by [`OAuthClient::exchange_token`]
+///
+/// # Example
+/// ```no_run
+/// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient, token_type};
+///
+/// # async fn run(metadata: &AuthorizationServerMetadata, user_token: &str) -> Result<(), ClientError> {
+/// let client = OAuthClient::new("gateway").with_secret("s3cret");
+///
+/// let exchanged = client
+///     .exchange_token(metadata, user_token, token_type::ACCESS_TOKEN)
+///     .with_audience("billing")
+///     .send()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[must_use = "a token request does nothing until `send` is awaited"]
 pub struct TokenExchangeRequest<'a> {
     request: TokenRequest<'a>,
@@ -407,6 +456,22 @@ impl TokenExchangeRequest<'_> {
     ///
     /// Defaults, per RFC 8693 Section 2.1, to whatever the server
     /// considers equivalent to an access token.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient, token_type};
+    ///
+    /// # async fn run(metadata: &AuthorizationServerMetadata, user_token: &str) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("gateway").with_secret("s3cret");
+    ///
+    /// let exchanged = client
+    ///     .exchange_token(metadata, user_token, token_type::ACCESS_TOKEN)
+    ///     .with_requested_token_type(token_type::JWT)
+    ///     .send()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_requested_token_type(mut self, token_type: impl Into<String>) -> Self {
         self.request
             .params
@@ -419,6 +484,22 @@ impl TokenExchangeRequest<'_> {
     ///
     /// Use [`with_resource`](Self::with_resource) instead when the target
     /// is identified by URI.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient, token_type};
+    ///
+    /// # async fn run(metadata: &AuthorizationServerMetadata, user_token: &str) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("gateway").with_secret("s3cret");
+    ///
+    /// let exchanged = client
+    ///     .exchange_token(metadata, user_token, token_type::ACCESS_TOKEN)
+    ///     .with_audience("billing")
+    ///     .send()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
         self.request.params.push(("audience", audience.into()));
         self
@@ -426,6 +507,26 @@ impl TokenExchangeRequest<'_> {
 
     /// Sets the `actor_token` and its type - the party acting *on behalf
     /// of* the subject, for delegation semantics (RFC 8693 Section 2.1)
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{AuthorizationServerMetadata, ClientError, OAuthClient, token_type};
+    ///
+    /// # async fn run(
+    /// #     metadata: &AuthorizationServerMetadata,
+    /// #     user_token: &str,
+    /// #     service_token: &str,
+    /// # ) -> Result<(), ClientError> {
+    /// let client = OAuthClient::new("gateway").with_secret("s3cret");
+    ///
+    /// let exchanged = client
+    ///     .exchange_token(metadata, user_token, token_type::ACCESS_TOKEN)
+    ///     .with_actor_token(service_token, token_type::ACCESS_TOKEN)
+    ///     .send()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_actor_token(
         mut self,
         actor_token: impl Into<String>,

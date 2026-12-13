@@ -156,7 +156,27 @@ impl TestServerBuilder {
         self
     }
 
-    /// Configures whether to use HTTPS
+    /// Makes [`TestServer::url`] build `https://` URLs, for an app configured with TLS.
+    ///
+    /// It configures no TLS itself: set it up in [`configure`](Self::configure).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::test::TestServer;
+    ///
+    /// # async fn run() {
+    /// let server = TestServer::builder()
+    ///     .configure(|app| app.with_tls(|tls| tls.set_pem("tests/tls")))
+    ///     .with_https()
+    ///     .setup(|app| {
+    ///         app.map_get("/ping", || async { "pong" });
+    ///     })
+    ///     .build()
+    ///     .await;
+    ///
+    /// server.shutdown().await;
+    /// # }
+    /// ```
     pub fn with_https(mut self) -> Self {
         self.is_https = true;
         self

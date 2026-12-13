@@ -199,6 +199,17 @@ impl PrivateKeyJwt {
     ///
     /// Servers that hold more than one key for a client need it to pick
     /// the right one; it is otherwise optional.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{ClientError, JwsAlgorithm, PrivateKeyJwt};
+    ///
+    /// # fn run(pem: &[u8]) -> Result<(), ClientError> {
+    /// let key = PrivateKeyJwt::from_pem(pem, JwsAlgorithm::ES256)?
+    ///     .with_key_id("2026-08");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
         self.key_id = Some(key_id.into());
         self
@@ -206,6 +217,18 @@ impl PrivateKeyJwt {
 
     /// Overrides how long a generated assertion stays valid
     /// ([`DEFAULT_ASSERTION_LIFETIME`] by default)
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga_oauth_client::{ClientError, JwsAlgorithm, PrivateKeyJwt};
+    ///
+    /// # fn run(pem: &[u8]) -> Result<(), ClientError> {
+    /// let key = PrivateKeyJwt::from_pem(pem, JwsAlgorithm::ES256)?
+    ///     .with_lifetime(Duration::from_secs(60));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_lifetime(mut self, lifetime: Duration) -> Self {
         self.lifetime = lifetime;
         self
@@ -219,6 +242,17 @@ impl PrivateKeyJwt {
     /// array - useful when a server is inconsistent about the trailing
     /// slash of its issuer, since `aud` matching is membership-based
     /// (RFC 7519 Section 4.1.3).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::{ClientError, JwsAlgorithm, PrivateKeyJwt};
+    ///
+    /// # fn run(pem: &[u8]) -> Result<(), ClientError> {
+    /// let key = PrivateKeyJwt::from_pem(pem, JwsAlgorithm::ES256)?
+    ///     .with_audiences(["https://auth.example.com", "https://auth.example.com/"]);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_audiences<I, S>(mut self, audiences: I) -> Self
     where
         I: IntoIterator<Item = S>,
