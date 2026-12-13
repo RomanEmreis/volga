@@ -17,6 +17,7 @@ use async_compression::Level;
 use futures_util::TryStreamExt;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
+use hyper::header::{IF_RANGE, RANGE};
 use hyper::http::response::Parts;
 use tokio_util::io::{ReaderStream, StreamReader};
 
@@ -25,7 +26,7 @@ use crate::{
     error::Error,
     headers::{
         ACCEPT_ENCODING, ACCEPT_RANGES, AcceptEncoding, CONTENT_ENCODING, CONTENT_LENGTH, Encoding,
-        Header, Quality, VARY,
+        Header, HeaderValue, Quality, VARY,
     },
     http::StatusCode,
     middleware::{HttpContext, NextFn},
@@ -140,20 +141,51 @@ impl<'a> Route<'a> {
     }
 }
 
-async fn make_compression_fn(ctx: HttpContext, next: NextFn) -> HttpResult {
-    let accept_encoding = ctx.extract::<Header<AcceptEncoding>>();
+async fn make_compression_fn(mut ctx: HttpContext, next: NextFn) -> HttpResult {
+    let negotiated = match ctx.extract::<Header<AcceptEncoding>>() {
+        Ok(accept_encoding) => negotiate(&accept_encoding.into_inner()),
+        Err(_) => Negotiated::AsIs,
+    };
+
+    // A range counts the bytes of the representation as it is stored, and the client asks
+    // for one of the representation it holds. When this response is re-encoded those are not
+    // the same, so the range is dropped and the whole representation is sent.
+    if let Negotiated::Encode(encoding) = negotiated
+        && encoding != Encoding::Identity
+    {
+        let headers = ctx.request_mut().headers_mut();
+        headers.remove(RANGE);
+        headers.remove(IF_RANGE);
+    }
+
     let http_result = next(ctx).await;
-    if let Ok(accept_encoding) = accept_encoding {
-        negotiate(accept_encoding, http_result)
-    } else {
-        http_result
+    match negotiated {
+        Negotiated::AsIs => http_result,
+        Negotiated::Encode(encoding) => compress(encoding, http_result),
+        // None of the encodings the client accepts is one the server can produce: a
+        // refusal, answered by the error handler with the encodings there are
+        Negotiated::NotAcceptable => Err(Error::from(StatusCode::NOT_ACCEPTABLE)
+            .with_header((VARY, ACCEPT_ENCODING))
+            .with_header((ACCEPT_ENCODING, Encoding::stringify(SUPPORTED_ENCODINGS)))),
     }
 }
 
-fn negotiate(accept_encoding: Header<AcceptEncoding>, http_result: HttpResult) -> HttpResult {
-    let accept_encoding = accept_encoding.into_inner();
+/// What a request's `Accept-Encoding` decides about its response
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Negotiated {
+    /// Sent as it is: `Accept-Encoding` is empty or does not parse
+    AsIs,
+
+    /// Sent in this encoding
+    Encode(Encoding),
+
+    /// Refused with `406`: the client accepts no encoding the server can produce
+    NotAcceptable,
+}
+
+fn negotiate(accept_encoding: &HeaderValue) -> Negotiated {
     if accept_encoding.is_empty() {
-        return http_result;
+        return Negotiated::AsIs;
     }
 
     let mut encodings_with_weights = vec![];
@@ -169,17 +201,17 @@ fn negotiate(accept_encoding: Header<AcceptEncoding>, http_result: HttpResult) -
 
     if !encodings_with_weights.is_empty() && encodings_with_weights[0].item.is_any() {
         #[cfg(feature = "compression-brotli")]
-        return compress(Encoding::Brotli, http_result);
+        return Negotiated::Encode(Encoding::Brotli);
 
         #[cfg(all(feature = "compression-gzip", not(feature = "compression-brotli")))]
-        return compress(Encoding::Gzip, http_result);
+        return Negotiated::Encode(Encoding::Gzip);
 
         #[cfg(all(
             feature = "compression-zstd",
             not(feature = "compression-brotli"),
             not(feature = "compression-gzip")
         ))]
-        return compress(Encoding::Zstd, http_result);
+        return Negotiated::Encode(Encoding::Zstd);
 
         #[cfg(all(
             not(feature = "compression-brotli"),
@@ -187,22 +219,17 @@ fn negotiate(accept_encoding: Header<AcceptEncoding>, http_result: HttpResult) -
             not(feature = "compression-zstd"),
             not(feature = "compression-full")
         ))]
-        return http_result;
+        return Negotiated::AsIs;
     }
 
     let supported = SUPPORTED_ENCODINGS.iter().collect::<HashSet<_>>();
 
-    for encoding in encodings_with_weights {
-        if supported.contains(&encoding.item) {
-            return compress(encoding.item, http_result);
-        }
-    }
-
-    // None of the encodings the client accepts is one the server can produce: a refusal,
-    // answered by the error handler with the encodings there are
-    Err(Error::from(StatusCode::NOT_ACCEPTABLE)
-        .with_header((VARY, ACCEPT_ENCODING))
-        .with_header((ACCEPT_ENCODING, Encoding::stringify(SUPPORTED_ENCODINGS))))
+    encodings_with_weights
+        .into_iter()
+        .find(|encoding| supported.contains(&encoding.item))
+        .map_or(Negotiated::NotAcceptable, |encoding| {
+            Negotiated::Encode(encoding.item)
+        })
 }
 
 fn compress(encoding: Encoding, http_result: HttpResult) -> HttpResult {
@@ -216,9 +243,15 @@ fn compress(encoding: Encoding, http_result: HttpResult) -> HttpResult {
 
     if let Ok(response) = http_result {
         let (mut parts, body) = response.into_parts();
+        parts.headers.append(VARY, ACCEPT_ENCODING.into());
+
+        // `identity` sends the bytes as they are, so their length and ranges still hold
+        if encoding == Encoding::Identity {
+            return Ok(HttpResponse::from_parts(parts, body));
+        }
+
         parts.headers.remove(CONTENT_LENGTH);
         parts.headers.remove(ACCEPT_RANGES);
-        parts.headers.append(VARY, ACCEPT_ENCODING.into());
 
         let body = compress_body(&mut parts, encoding, body);
 

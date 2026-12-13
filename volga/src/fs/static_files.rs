@@ -137,8 +137,10 @@
 //! for `*` alone and `If-Range` holds for the `Last-Modified` date - which is what a browser
 //! resumes a download with when the tag it holds is weak.
 //!
-//! The compression middleware leaves a `206` as it is, since its `Content-Range` counts the
-//! bytes of the file. A whole file it compresses loses `Accept-Ranges` and `Content-Length`.
+//! A range counts the bytes of the file as stored, so when the compression middleware
+//! re-encodes the response it drops `Range` and `If-Range` from the request and sends the
+//! whole file, without `Accept-Ranges` and `Content-Length`. A client that accepts only
+//! `identity`, as a browser does for `<video>`, is served ranges through it.
 //!
 //! [`ETagSource::Metadata`]: crate::headers::ETagSource::Metadata
 //! [`ETagSource::Content`]: crate::headers::ETagSource::Content
@@ -174,7 +176,7 @@ use crate::headers::{
     CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderMap, HttpHeaders, LAST_MODIFIED, ResponseCaching,
     helpers::{Precondition, evaluate_preconditions},
 };
-use crate::http::range::{self, Ranged, range_not_satisfiable};
+use crate::http::range;
 use hyper::header::IF_RANGE;
 
 mod etag;
@@ -599,7 +601,7 @@ async fn respond(serving: &Serving, method: &Method, headers: &HeaderMap) -> Htt
             // A failure here is a file that is there and cannot be read, which is an error
             // to report rather than a reason to pretend nothing was found.
             let caching = caching_for(path, metadata, *policy).await?;
-            respond_with_file_or_304_impl(path, metadata.len(), &caching, method, headers).await
+            respond_with_file_or_304_impl(path, metadata, *policy, &caching, method, headers).await
         }
     }
 }
@@ -631,7 +633,7 @@ async fn respond_with_shell_impl(
     let metadata = metadata(path).await?;
     let caching = caching_for(path, &metadata, policy).await?;
 
-    respond_with_file_or_304_impl(path, metadata.len(), &caching, method, headers).await
+    respond_with_file_or_304_impl(path, &metadata, policy, &caching, method, headers).await
 }
 
 /// Builds what a file is served with: the `Cache-Control` its role earns it, and the `ETag`
@@ -648,7 +650,7 @@ async fn caching_for(
     Ok(caching)
 }
 
-/// Answers a request for a file of `len` bytes: with a `304` or a `412` when its
+/// Answers a request for a file `probed` describes: with a `304` or a `412` when its
 /// preconditions decide it, then with the range it asks for, and with the whole file
 /// otherwise.
 ///
@@ -659,7 +661,8 @@ async fn caching_for(
 #[inline]
 async fn respond_with_file_or_304_impl(
     path: &Path,
-    len: u64,
+    probed: &Metadata,
+    policy: RolePolicy,
     caching: &ResponseCaching,
     method: &Method,
     headers: &HeaderMap,
@@ -671,7 +674,9 @@ async fn respond_with_file_or_304_impl(
             (CACHE_CONTROL, caching.cache_control()),
         ]),
         Precondition::Failed => Err(StatusCode::PRECONDITION_FAILED.into()),
-        Precondition::Proceed => respond_with_file_impl(path, len, caching, method, headers).await,
+        Precondition::Proceed => {
+            respond_with_file_impl(path, probed, policy, caching, method, headers).await
+        }
     }
 }
 
@@ -691,16 +696,38 @@ async fn respond_with_folder_impl(path: &Path, content_root: &Path, is_root: boo
     html!(html)
 }
 
-/// Answers with a file of `len` bytes, or with the range of it the request asks for; see
+/// Answers with the file at `path`, or with the range of it the request asks for; see
 /// [`crate::http::range`] for which.
+///
+/// The length is read from the file that is opened rather than from `probed`, since the
+/// file can be replaced in between, while the group's middleware runs. A replaced file is
+/// served with validators derived from the opened file, not with the `caching` the probe's
+/// file was evaluated by.
 #[inline]
 async fn respond_with_file_impl(
     path: &Path,
-    len: u64,
+    probed: &Metadata,
+    policy: RolePolicy,
     caching: &ResponseCaching,
     method: &Method,
     headers: &HeaderMap,
 ) -> HttpResult {
+    let mut file = File::open(path).await?;
+    let opened = file.metadata().await?;
+    let len = opened.len();
+
+    let refreshed = if etag::same_version(probed, &opened) {
+        None
+    } else {
+        let etag = etag::of_open(path, &mut file, &opened, policy.etag()).await?;
+        Some(ResponseCaching::from_parts(
+            etag,
+            opened.modified()?,
+            policy.cache_control(),
+        ))
+    };
+    let caching = refreshed.as_ref().unwrap_or(caching);
+
     let mime = crate::fs::get_mime_or_octet_stream(path);
     let head = crate::response!(
         StatusCode::OK,
@@ -719,12 +746,7 @@ async fn respond_with_file_impl(
         head.headers(),
         len,
     );
-    // Refused before the file is opened, since nothing of it is sent
-    if ranged == Ranged::Unsatisfiable {
-        return Err(range_not_satisfiable(len));
-    }
 
-    let file = File::open(path).await?;
     range::respond(head, file, ranged, len)
 }
 
@@ -1305,13 +1327,131 @@ mod tests {
         let path = PathBuf::from("tests/static/index.html");
         let caching = caching_of(&env, "tests/static/index.html").await;
 
-        let len = metadata(&path).await.unwrap().len();
+        let probed = metadata(&path).await.unwrap();
 
-        let response = respond_with_file_impl(&path, len, &caching, &Method::GET, &no_headers())
+        let response = respond_with_file_impl(
+            &path,
+            &probed,
+            env.policy_for(&path),
+            &caching,
+            &Method::GET,
+            &no_headers(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.headers().get("Content-Type").unwrap(), "text/html");
+    }
+
+    /// Writes `contents` under `path` the way a deploy does - a new file renamed over the old -
+    /// modified at `secs` past the epoch.
+    fn deploy(path: &Path, contents: &str, secs: u64) {
+        let staged = path.with_extension("staged");
+        std::fs::write(&staged, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+        std::fs::rename(&staged, path).unwrap();
+    }
+
+    /// Answers a request for the file at `name` under `root` that the probe found as `short`
+    /// and that is replaced by `longer contents` before it is opened.
+    async fn serve_replaced(root: &Path, name: &str, headers: HeaderMap) -> crate::HttpResponse {
+        let path = root.join(name);
+        let env = HostEnv::new(root);
+
+        deploy(&path, "short", 1_700_000_000);
+        let probed = metadata(&path).await.unwrap();
+        let caching = caching_for(&path, &probed, env.policy_for(&path))
             .await
             .unwrap();
 
-        assert_eq!(response.headers().get("Content-Type").unwrap(), "text/html");
+        deploy(&path, "longer contents", 1_700_000_060);
+
+        respond_with_file_impl(
+            &path,
+            &probed,
+            env.policy_for(&path),
+            &caching,
+            &Method::GET,
+            &headers,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn body_of(response: crate::HttpResponse) -> bytes::Bytes {
+        use http_body_util::BodyExt;
+
+        response
+            .into_inner()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+    }
+
+    /// A file replaced after the probe found it is served with the validators of the file
+    /// that is sent - derived from its bytes for the shell, from its metadata for an asset -
+    /// and at the length it has now.
+    #[tokio::test]
+    async fn it_serves_a_replaced_file_with_its_own_validators() {
+        for name in ["index.html", "data.txt"] {
+            let root = tempfile::tempdir().unwrap();
+            let response = serve_replaced(root.path(), name, no_headers()).await;
+
+            let path = root.path().join(name);
+            let env = HostEnv::new(root.path());
+            let current = caching_of(&env, path.to_str().unwrap()).await;
+
+            assert_eq!(response.status(), 200, "{name}");
+            assert_eq!(response.headers()["content-length"], "15", "{name}");
+            assert_eq!(response.headers()["etag"], current.etag(), "{name}");
+            assert_eq!(
+                response.headers()["last-modified"],
+                current.last_modified().as_str(),
+                "{name}"
+            );
+            assert_eq!(body_of(response).await, "longer contents", "{name}");
+        }
+    }
+
+    /// The `If-Range` a client sends describes the file it was served before the
+    /// replacement, so it is sent the whole new one; without `If-Range` it asked for the
+    /// range of whatever is there.
+    #[tokio::test]
+    async fn it_reads_the_range_of_a_replaced_file_against_its_own_validators() {
+        use hyper::header::{IF_RANGE, RANGE};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-1"));
+        headers.insert(
+            IF_RANGE,
+            HeaderValue::from_str(&httpdate::fmt_http_date(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            ))
+            .unwrap(),
+        );
+
+        let response = serve_replaced(root.path(), "data.txt", headers).await;
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(body_of(response).await, "longer contents");
+
+        let root = tempfile::tempdir().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-1"));
+
+        let response = serve_replaced(root.path(), "data.txt", headers).await;
+
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()["content-range"], "bytes 0-1/15");
+        assert_eq!(body_of(response).await, "lo");
     }
 
     #[tokio::test]

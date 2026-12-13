@@ -332,22 +332,67 @@ async fn it_serves_a_range_from_the_middle_of_a_large_file() {
 }
 
 #[cfg(feature = "compression-full")]
-#[tokio::test]
-async fn it_leaves_a_range_uncompressed() {
-    let (_root, path) = content_root();
-    let server = TestServer::builder()
-        .configure(move |app| app.with_host_env(|env| env.with_content_root(&path)))
+async fn compressing_server(root: PathBuf) -> TestServer {
+    TestServer::builder()
+        .configure(move |app| app.with_host_env(|env| env.with_content_root(&root)))
         .setup(|app| {
             app.use_compression();
             app.use_static_files();
         })
         .build()
-        .await;
+        .await
+}
+
+/// A range counts the bytes of the file as it is stored, which is not what a compressed
+/// response sends: a client resuming a gzip download with `If-Range` must not be sent bytes
+/// of the identity file to append to it.
+#[cfg(feature = "compression-full")]
+#[tokio::test]
+async fn it_serves_the_whole_file_when_the_response_is_compressed() {
+    let (_root, path) = content_root();
+    let server = compressing_server(path).await;
+
+    let whole = get(&server, "/assets/data.txt", &[("accept-encoding", "gzip")]).await;
+    let last_modified = header(&whole, "last-modified").unwrap().to_owned();
+
+    assert_eq!(whole.status(), 200);
+    assert_eq!(header(&whole, "vary"), Some("accept-encoding"));
+    // The body is re-encoded, so neither the length nor `Accept-Ranges` describes it
+    assert!(header(&whole, "accept-ranges").is_none());
+
+    for request in [
+        vec![("range", "bytes=10-"), ("accept-encoding", "gzip")],
+        vec![
+            ("range", "bytes=10-"),
+            ("if-range", last_modified.as_str()),
+            ("accept-encoding", "gzip"),
+        ],
+    ] {
+        let resumed = get(&server, "/assets/data.txt", &request).await;
+
+        assert_eq!(resumed.status(), 200);
+        assert!(header(&resumed, "content-range").is_none());
+        assert_eq!(header(&resumed, "vary"), Some("accept-encoding"));
+        assert_eq!(resumed.text().await.unwrap(), CONTENTS);
+    }
+
+    server.shutdown().await;
+}
+
+/// `identity` sends the file as it is stored, so ranges and the length still hold.
+#[cfg(feature = "compression-full")]
+#[tokio::test]
+async fn it_serves_a_range_when_the_client_accepts_identity_alone() {
+    let (_root, path) = content_root();
+    let server = compressing_server(path).await;
+
+    // What a browser sends for `<video>` and `<audio>`
+    let accept = ("accept-encoding", "identity;q=1, *;q=0");
 
     let ranged = get(
         &server,
         "/assets/data.txt",
-        &[("range", "bytes=10-15"), ("accept-encoding", "gzip")],
+        &[("range", "bytes=10-15"), accept],
     )
     .await;
 
@@ -357,11 +402,12 @@ async fn it_leaves_a_range_uncompressed() {
     assert_eq!(header(&ranged, "content-length"), Some("6"));
     assert_eq!(ranged.text().await.unwrap(), "abcdef");
 
-    // The whole file is re-encoded, so neither the length nor `Accept-Ranges` describes it
-    let whole = get(&server, "/assets/data.txt", &[("accept-encoding", "gzip")]).await;
+    let whole = get(&server, "/assets/data.txt", &[accept]).await;
 
     assert_eq!(whole.status(), 200);
-    assert!(header(&whole, "accept-ranges").is_none());
+    assert_eq!(header(&whole, "accept-ranges"), Some("bytes"));
+    assert_eq!(header(&whole, "content-length"), Some("36"));
+    assert_eq!(header(&whole, "vary"), Some("accept-encoding"));
 
     server.shutdown().await;
 }

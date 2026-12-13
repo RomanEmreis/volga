@@ -33,6 +33,7 @@ use crate::{
     utils::lower_hex,
 };
 use sha1::{Digest, Sha1};
+use std::io::SeekFrom;
 use std::{
     collections::HashMap,
     fs::Metadata,
@@ -40,7 +41,10 @@ use std::{
     sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::SystemTime,
 };
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt},
+};
 
 /// How much of a file is read at a time while it is hashed.
 ///
@@ -167,6 +171,28 @@ pub(super) async fn of(
     }
 }
 
+/// Derives the `ETag` of `path` from a handle already open on it and the `metadata` of that
+/// handle, so the tag describes the bytes the handle serves. The handle is left at its start.
+#[inline]
+pub(super) async fn of_open(
+    path: &Path,
+    file: &mut File,
+    metadata: &Metadata,
+    source: ETagSource,
+) -> Result<ETag, Error> {
+    match source {
+        ETagSource::Metadata => ETag::try_from(metadata),
+        ETagSource::Content => from_open_contents(path, file, metadata).await,
+    }
+}
+
+/// Returns `true` when two `stat`s describe the same version of a file, by the same check
+/// the cache of content tags makes.
+#[inline]
+pub(super) fn same_version(a: &Metadata, b: &Metadata) -> bool {
+    matches!((Version::of(a), Version::of(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Derives the tag from the file's bytes, reading them only when no entry describes the
 /// version that is on disk.
 #[inline]
@@ -181,16 +207,37 @@ async fn from_contents(path: &Path, metadata: &Metadata) -> Result<ETag, Error> 
     // same time. They hash the same bytes and store the same tag, so the race is paid for
     // in a second read and in nothing else - which is cheaper than the machinery that would
     // hold one of them while the other reads.
-    let etag = ETag::try_weak(hash_contents(path).await?)?;
+    let mut file = File::open(path).await?;
+    let etag = ETag::try_weak(hash_contents(&mut file).await?)?;
     store(path, version, etag.clone());
 
     Ok(etag)
 }
 
-/// Reads the file and returns the hex SHA-1 of its contents.
+/// [`from_contents`] for a file that is already open: the bytes hashed on a miss are the
+/// handle's, which is then moved back to its start.
 #[inline]
-async fn hash_contents(path: &Path) -> Result<String, Error> {
-    let mut file = File::open(path).await?;
+async fn from_open_contents(
+    path: &Path,
+    file: &mut File,
+    metadata: &Metadata,
+) -> Result<ETag, Error> {
+    let version = Version::of(metadata)?;
+
+    if let Some(etag) = cached(path, version) {
+        return Ok(etag);
+    }
+
+    let etag = ETag::try_weak(hash_contents(file).await?)?;
+    file.seek(SeekFrom::Start(0)).await?;
+    store(path, version, etag.clone());
+
+    Ok(etag)
+}
+
+/// Reads `file` to its end and returns the hex SHA-1 of what it read.
+#[inline]
+async fn hash_contents(file: &mut (impl AsyncRead + Unpin)) -> Result<String, Error> {
     let mut buf = vec![0_u8; CHUNK_SIZE];
     let mut hasher = Sha1::new();
 
@@ -514,6 +561,62 @@ mod tests {
 
         assert_eq!(first_meta.len(), second_meta.len());
         assert_ne!(first.as_ref(), second.as_ref());
+    }
+
+    /// The tag of an open handle is derived from its bytes, agrees with the one derived by
+    /// path, and leaves the handle where the body starts reading.
+    #[tokio::test]
+    async fn open_handle_tag_is_the_content_tag_and_rewinds() {
+        let path = temp_path("open-handle.html");
+        let metadata = write(&path, b"<script src=/a1b2c3.js>");
+
+        let mut file = File::open(&path).await.unwrap();
+        let handle_meta = file.metadata().await.unwrap();
+        // Hashed from the handle, not answered from an entry the path left in the cache
+        let from_handle = from_open_contents(&path, &mut file, &handle_meta)
+            .await
+            .unwrap();
+
+        let mut rest = String::new();
+        file.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "<script src=/a1b2c3.js>");
+
+        let by_path = of(&path, &metadata, ETagSource::Content).await.unwrap();
+        assert_eq!(from_handle.as_ref(), by_path.as_ref());
+    }
+
+    #[tokio::test]
+    async fn open_handle_tag_follows_the_metadata_source() {
+        let path = temp_path("open-handle.css");
+        let metadata = write(&path, b"body {}");
+        let mut file = File::open(&path).await.unwrap();
+
+        let tag = of_open(&path, &mut file, &metadata, ETagSource::Metadata)
+            .await
+            .unwrap();
+
+        assert_eq!(tag.as_ref(), ETag::try_from(&metadata).unwrap().as_ref());
+    }
+
+    #[test]
+    fn same_version_tells_a_deploy_apart() {
+        let path = temp_path("same-version.html");
+        let before = write(&path, b"<script src=/a1b2c3.js>");
+
+        assert!(same_version(&before, &std::fs::metadata(&path).unwrap()));
+
+        let after = deploy(
+            &path,
+            b"<script src=/d4e5f6.js>",
+            before.modified().unwrap(),
+        );
+
+        // Same length and modification time: only what identifies the file itself moved,
+        // and on Windows that may be nothing - see `discriminators`
+        #[cfg(unix)]
+        assert!(!same_version(&before, &after));
+        #[cfg(not(unix))]
+        let _ = after;
     }
 
     #[tokio::test]

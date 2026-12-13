@@ -184,7 +184,7 @@ pub(crate) fn select(
 ///
 /// `Accept-Ranges` tells a client it may ask for a part of the file next, and the length is
 /// what it plans the parts by. The compression middleware drops both when it re-encodes the
-/// body, since neither describes what it sends then, and leaves a `206` as it is.
+/// body, and drops the request's `Range` before it, so no `206` is re-encoded.
 ///
 /// A `206` keeps every header of `head`: RFC 9110 Section 15.3.7 has it carry the validators
 /// and the `Cache-Control` a `200` would. The file is moved to the start of the range by the
