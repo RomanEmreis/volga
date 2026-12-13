@@ -249,11 +249,8 @@ impl WebSocketConnection {
             .as_ref()
             .and_then(|p| p.to_str().ok())
         {
-            let mut split = sec_websocket_protocol.split(',').map(str::trim);
-            self.protocol = known
-                .iter()
-                .find(|&&proto| split.any(|req_proto| req_proto == proto))
-                .map(|&protocol| HeaderValue::from_static(protocol));
+            self.protocol =
+                select_protocol(sec_websocket_protocol, &known).map(HeaderValue::from_static);
         }
         self
     }
@@ -322,6 +319,19 @@ impl WebSocketConnection {
         hasher.update(super::WEBSOCKET_GUID.as_bytes());
         STANDARD.encode(hasher.finalize())
     }
+}
+
+/// Returns the first of `known`, in the server's order, that the client offers in
+/// `offered`, a comma-separated `Sec-WebSocket-Protocol` value.
+///
+/// Each known protocol is compared with a fresh iterator over `offered`: one shared
+/// iterator would be consumed by the first comparisons and miss values for the next ones.
+#[inline]
+fn select_protocol(offered: &str, known: &[&'static str]) -> Option<&'static str> {
+    known
+        .iter()
+        .copied()
+        .find(|&proto| offered.split(',').any(|value| value.trim() == proto))
 }
 
 #[inline]
@@ -705,6 +715,62 @@ mod tests {
         assert_eq!(conn.config.read_buffer_size, 1024);
         assert_eq!(conn.config.write_buffer_size, 1024);
         assert_eq!(conn.config.max_frame_size, Some(1024usize));
+    }
+
+    fn conn_offering(protocols: Option<&str>) -> WebSocketConnection {
+        let mut builder = Request::connect("/ws").version(Version::HTTP_2);
+        if let Some(protocols) = protocols {
+            builder = builder.header(SEC_WEBSOCKET_PROTOCOL, protocols);
+        }
+        let mut req = builder.body(()).unwrap();
+
+        let u = hyper::upgrade::on(&mut req);
+        req.extensions_mut().insert(u);
+        req.extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        let scope = HttpRequestScope {
+            error_handler: PipelineErrorHandler::from(ErrorFunc::new(|_| async move {})),
+            ..HttpRequestScope::default()
+        };
+
+        let (parts, _) = req.into_parts();
+
+        WebSocketConnection::from_head(RequestHead::with_scope(&parts, &scope)).unwrap()
+    }
+
+    #[test]
+    fn it_selects_a_later_known_protocol_the_client_offers() {
+        let conn = conn_offering(Some("b")).with_protocols(["a", "b"]);
+
+        assert_eq!(conn.protocol, Some(HeaderValue::from_static("b")));
+    }
+
+    #[test]
+    fn it_selects_the_first_known_protocol_in_the_server_order() {
+        let conn = conn_offering(Some("b, a")).with_protocols(["a", "b"]);
+
+        assert_eq!(conn.protocol, Some(HeaderValue::from_static("a")));
+    }
+
+    #[test]
+    fn it_selects_no_protocol_without_overlap() {
+        let conn = conn_offering(Some("c, d")).with_protocols(["a", "b"]);
+
+        assert_eq!(conn.protocol, None);
+    }
+
+    #[test]
+    fn it_selects_no_protocol_when_the_client_offers_none() {
+        let conn = conn_offering(None).with_protocols(["a", "b"]);
+
+        assert_eq!(conn.protocol, None);
+    }
+
+    #[test]
+    fn it_ignores_whitespace_around_offered_protocols() {
+        let conn = conn_offering(Some("  c ,\tb  ,a")).with_protocols(["b", "a"]);
+
+        assert_eq!(conn.protocol, Some(HeaderValue::from_static("b")));
     }
 
     #[test]
