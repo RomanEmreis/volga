@@ -82,8 +82,11 @@ impl ExpansionRatio {
     /// `ratio` is a multiplier for `compressed_so_far`, and `slack_bytes` is an additional
     /// constant allowance.
     ///
-    /// The values are taken as they are: a `ratio` of `0` allows `slack_bytes` of output and
-    /// no more.
+    /// `ratio` must be greater than zero.
+    ///
+    /// # Panics
+    /// In debug builds, if `ratio` is `0`. Release builds do not check it, so validate a ratio
+    /// that comes from outside the program before passing it here.
     #[inline]
     pub fn new(ratio: usize, slack_bytes: usize) -> Self {
         debug_assert!(ratio > 0, "expansion ratio must be greater than zero");

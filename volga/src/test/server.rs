@@ -164,6 +164,7 @@ impl TestServerBuilder {
     /// ```no_run
     /// use volga::test::TestServer;
     ///
+    /// # #[cfg(feature = "tls")]
     /// # async fn run() {
     /// let server = TestServer::builder()
     ///     .configure(|app| app.with_tls(|tls| tls.set_pem("tests/tls")))
