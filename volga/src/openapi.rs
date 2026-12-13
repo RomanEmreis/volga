@@ -648,7 +648,17 @@ impl App {
         self
     }
 
-    /// Sets OpenAPI registry with the provided configuration.
+    /// Sets the OpenAPI configuration, replacing one set before.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, openapi::OpenApiConfig};
+    ///
+    /// let mut app = App::new()
+    ///     .set_open_api(OpenApiConfig::new().with_title("Shop API").with_ui());
+    ///
+    /// app.use_open_api();
+    /// ```
     pub fn set_open_api(mut self, config: OpenApiConfig) -> Self {
         self.openapi.registry = Some(OpenApiRegistry::new(config.clone()));
         self.openapi.config = Some(config);
@@ -658,6 +668,17 @@ impl App {
 
     /// Registers the OpenAPI JSON endpoint, and the UI page with [`OpenApiConfig::with_ui`]:
     /// Swagger UI, or the UI selected with [`OpenApiConfig::with_ui_kind`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ok};
+    ///
+    /// let mut app = App::new()
+    ///     .with_open_api(|cfg| cfg.with_title("Shop API").with_ui());
+    ///
+    /// app.use_open_api();
+    /// app.map_get("/items", || async { ok!("apple, pear") });
+    /// ```
     pub fn use_open_api(&mut self) -> &mut Self {
         let (Some(registry), Some(config)) =
             (self.openapi.registry.clone(), &mut self.openapi.config)

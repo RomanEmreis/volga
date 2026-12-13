@@ -44,6 +44,30 @@ Dry and to the point:
   needs a closer look.
 - The description is proportional to the diff: a small change gets a short one.
 
+## Documentation
+
+Doc comments are written for the person using the API: clean and clear, not merely short.
+
+- The first line is one sentence saying what the item does, in the third person: "Registers
+  ...", "Sets ...", "Returns ...".
+- Then the behavior as the user sees it: defaults, what happens on failure (the status a
+  request is answered with, the error returned), and how the item interacts with its
+  neighbors.
+- Every public item explains itself. The `App`, `Route` and `RouteGroup` forms of one method
+  each say what they do in their own scope and carry their own example; a link to a sibling
+  can add detail, never replace the text.
+- Configuration methods and extractors get an example. Examples compile (`no_run` where they
+  would start a server), carry no unused names, and assert the result where that is cheap.
+  An existing example is not removed.
+- Enumerable things are lists: the variants of an enum, the values a `Limit` takes, the
+  parameters of a constructor.
+- `# Panics`, `# Errors` and `# Security` state the condition in the user's terms: what was
+  passed, what the user sees.
+- A "why" stays when it changes how the API is used, such as why a cache is bypassed. Why the
+  implementation is the way it is - rejected alternatives, benchmark setups, the internals of a
+  dependency - goes to a code comment or `docs/api-design.md`.
+- Characters come from a US keyboard: `-` instead of an em dash, `->` instead of an arrow.
+
 ## Breaking changes
 
 Breaking changes are welcome, but:

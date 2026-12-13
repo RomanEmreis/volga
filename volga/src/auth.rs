@@ -238,6 +238,16 @@ impl App {
     /// Panics when no OAuth configuration is set (via
     /// [`with_oauth`](App::with_oauth), [`set_oauth`](App::set_oauth) or the
     /// `[oauth.client]` config file section), or when it names no issuer.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let mut app = App::new()
+    ///     .with_oauth(|oauth| oauth.with_issuer("https://auth.example.com"));
+    ///
+    /// app.use_oauth();
+    /// ```
     #[cfg(feature = "oauth-client")]
     pub fn use_oauth(&mut self) -> &mut Self {
         match &self.oauth_client_config {

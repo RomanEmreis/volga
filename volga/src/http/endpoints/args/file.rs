@@ -17,7 +17,7 @@ use crate::http::{
     endpoints::args::{FromPayload, Payload, Source},
 };
 
-/// See [`FileStream<B>`] for more details.
+/// A file sent as the request body, read as a [`FileStream`].
 pub type File = FileStream<HttpBody>;
 
 /// Describes a single file stream

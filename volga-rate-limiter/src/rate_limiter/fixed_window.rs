@@ -172,6 +172,19 @@ impl FixedWindowRateLimiter {
     /// # Panics
     ///
     /// Panics if `window_size` is less than 1 second.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// use volga_rate_limiter::{RateLimiter, FixedWindowRateLimiter};
+    ///
+    /// let limiter = FixedWindowRateLimiter::new(2, Duration::from_secs(3600));
+    /// let client = 42; // a client's partition key, such as a hashed IP
+    ///
+    /// assert!(limiter.check(client));
+    /// assert!(limiter.check(client));
+    /// assert!(!limiter.check(client));
+    /// ```
     #[inline]
     pub fn new(max_requests: u32, window_size: Duration) -> Self {
         Self::with_time_source(max_requests, window_size, SystemTimeSource)
@@ -242,6 +255,15 @@ impl<T: TimeSource, S: FixedWindowStore> FixedWindowRateLimiter<T, S> {
     /// may be removed during subsequent `check` calls.
     ///
     /// This method does not perform immediate eviction.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// use volga_rate_limiter::FixedWindowRateLimiter;
+    ///
+    /// let mut limiter = FixedWindowRateLimiter::new(100, Duration::from_secs(60));
+    /// limiter.set_eviction(Duration::from_secs(600));
+    /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
         self.eviction_grace_secs = eviction.as_secs();

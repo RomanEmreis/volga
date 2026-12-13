@@ -69,7 +69,7 @@ impl<T: Into<String>> From<T> for OpenApiSpec {
 }
 
 impl OpenApiSpec {
-    /// Creates a new OpenAPI spec with the given name.
+    /// Creates a new OpenAPI spec with the given name, served at `/{name}/openapi.json`.
     #[inline]
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
@@ -79,7 +79,15 @@ impl OpenApiSpec {
         }
     }
 
-    /// Sets OpenAPI spec path.
+    /// Sets the path the spec's document is served at.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiConfig, OpenApiSpec};
+    ///
+    /// let config = OpenApiConfig::new()
+    ///     .with_spec(OpenApiSpec::new("v1").with_path("/docs/v1.json"));
+    /// ```
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
         self.spec_path = path.into();
         self
@@ -93,34 +101,76 @@ impl OpenApiConfig {
     }
 
     /// Sets the OpenAPI document title.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiConfig;
+    ///
+    /// let config = OpenApiConfig::new().with_title("Shop API");
+    /// assert_eq!(config.title(), "Shop API");
+    /// ```
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
     }
 
     /// Sets the OpenAPI document version.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiConfig;
+    ///
+    /// let config = OpenApiConfig::new().with_version("2.1.0");
+    /// # let _ = config;
+    /// ```
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
         self
     }
 
     /// Sets the OpenAPI document description.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiConfig;
+    ///
+    /// let config = OpenApiConfig::new().with_description("Orders, carts and payments.");
+    /// # let _ = config;
+    /// ```
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
-    /// Sets the OpenAPI spec.
+    /// Replaces the specs with `spec`, a single document.
     ///
-    /// Default: `/openapi.json`
+    /// Default: one spec served at `/openapi.json`
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::{OpenApiConfig, OpenApiSpec};
+    ///
+    /// let config = OpenApiConfig::new().with_spec(OpenApiSpec::new("v1"));
+    /// assert_eq!(config.specs().len(), 1);
+    /// ```
     pub fn with_spec(mut self, spec: OpenApiSpec) -> Self {
         self.specs = vec![spec];
         self
     }
 
-    /// Sets the OpenAPI specs.
+    /// Replaces the specs with `specs`, one document each; a route is bound to a document with
+    /// [`OpenApiRouteConfig::with_doc`](crate::OpenApiRouteConfig::with_doc), by the spec's
+    /// name. An empty list keeps the default spec.
     ///
-    /// Default: `/openapi.json`
+    /// Default: one spec served at `/openapi.json`
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiConfig;
+    ///
+    /// let config = OpenApiConfig::new().with_specs(["public", "admin"]);
+    /// assert_eq!(config.specs().len(), 2);
+    /// ```
     pub fn with_specs<I, S>(mut self, specs: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -135,11 +185,19 @@ impl OpenApiConfig {
         self
     }
 
-    /// Enables or disables the OpenAPI UI.
+    /// Enables the OpenAPI UI.
     ///
     /// The UI is Swagger UI unless [`with_ui_kind`](Self::with_ui_kind) selects another.
     ///
     /// Default: `false`
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiConfig;
+    ///
+    /// let config = OpenApiConfig::new().with_ui();
+    /// assert!(config.ui_enabled());
+    /// ```
     pub fn with_ui(mut self) -> Self {
         self.ui_enabled = true;
         self
@@ -148,6 +206,14 @@ impl OpenApiConfig {
     /// Sets the path where the OpenAPI UI is served.
     ///
     /// Default: `/openapi`
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiConfig;
+    ///
+    /// let config = OpenApiConfig::new().with_ui().with_ui_path("/docs");
+    /// assert_eq!(config.ui_path(), "/docs");
+    /// ```
     pub fn with_ui_path(mut self, path: impl Into<String>) -> Self {
         self.ui_path = path.into();
         self

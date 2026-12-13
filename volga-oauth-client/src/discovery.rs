@@ -67,6 +67,16 @@ impl DiscoveryClient {
     }
 
     /// Creates a discovery client with the given configuration
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga_oauth_client::{ClientConfig, DiscoveryClient};
+    ///
+    /// let discovery = DiscoveryClient::with_config(
+    ///     ClientConfig::new().with_timeout(Duration::from_secs(5)),
+    /// );
+    /// ```
     pub fn with_config(config: ClientConfig) -> Self {
         Self {
             transport: Transport::new(config),
@@ -80,6 +90,30 @@ impl DiscoveryClient {
     /// The transport's HTTPS policy applies to cached lookups as well: a
     /// URL the client would refuse to fetch is rejected even when the
     /// cache holds a document for it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::{collections::HashMap, sync::{Arc, Mutex}};
+    /// use serde_json::Value;
+    /// use volga_oauth_client::{DiscoveryClient, MetadataCache};
+    ///
+    /// #[derive(Default)]
+    /// struct InMemory(Mutex<HashMap<String, Value>>);
+    ///
+    /// impl MetadataCache for InMemory {
+    ///     fn get(&self, url: &str) -> Option<Value> {
+    ///         self.0.lock().ok()?.get(url).cloned()
+    ///     }
+    ///
+    ///     fn put(&self, url: &str, document: &Value) {
+    ///         if let Ok(mut map) = self.0.lock() {
+    ///             map.insert(url.to_owned(), document.clone());
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// let discovery = DiscoveryClient::new().with_cache(Arc::new(InMemory::default()));
+    /// ```
     pub fn with_cache(mut self, cache: Arc<dyn MetadataCache>) -> Self {
         self.cache = Some(cache);
         self

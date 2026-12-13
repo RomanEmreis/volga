@@ -1,4 +1,4 @@
-//! Macros for `OK 200` HTTP responses.
+//! Macros for `200 OK` HTTP responses.
 
 /// Creates a `200 OK` response.
 ///
@@ -514,9 +514,9 @@ mod tests {
     #[tokio::test]
     async fn it_creates_number_ok_response() {
         let number = 100;
+        // Through a variable: a literal, `ok!(100)`, takes the string-literal arm and does not
+        // compile; `ok!(json: 100)` does
         let response = ok!(number);
-        // this is known issue will be fixed in future releases.
-        // let response = ok!(100);
 
         assert!(response.is_ok());
 
@@ -551,9 +551,8 @@ mod tests {
     #[tokio::test]
     async fn it_creates_char_ok_response() {
         let ch = 'a';
+        // Through a variable, for the reason given in `it_creates_number_ok_response`
         let response = ok!(ch);
-        // this is known issue will be fixed in future releases.
-        //let response = ok!('a');
 
         assert!(response.is_ok());
 

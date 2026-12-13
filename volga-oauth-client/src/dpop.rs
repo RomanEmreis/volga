@@ -573,6 +573,20 @@ impl std::fmt::Debug for Dpop {
 }
 
 /// A proof under construction, created by [`Dpop::proof`]
+///
+/// # Example
+/// ```no_run
+/// use http::Method;
+/// use volga_oauth_client::{ClientError, Dpop};
+///
+/// # fn run(dpop: &Dpop, access_token: &str) -> Result<(), ClientError> {
+/// let proof = dpop
+///     .proof(&Method::POST, "https://api.example.com/orders")
+///     .with_access_token(access_token)
+///     .sign()?;
+/// # Ok(())
+/// # }
+/// ```
 #[must_use = "a proof does nothing until `sign` is called"]
 pub struct DpopProof<'a> {
     dpop: &'a Dpop,
@@ -591,6 +605,20 @@ impl<'a> DpopProof<'a> {
     /// Required on every request that carries a token: without it the
     /// proof covers the method and URL alone, and could be replayed
     /// alongside a different token by whoever intercepts it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use http::Method;
+    /// use volga_oauth_client::{ClientError, Dpop};
+    ///
+    /// # fn run(dpop: &Dpop, access_token: &str) -> Result<(), ClientError> {
+    /// let proof = dpop
+    ///     .proof(&Method::POST, "https://api.example.com/orders")
+    ///     .with_access_token(access_token)
+    ///     .sign()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_access_token(mut self, access_token: &'a str) -> Self {
         self.access_token = Some(access_token);
         self
@@ -598,6 +626,21 @@ impl<'a> DpopProof<'a> {
 
     /// Overrides the nonce, which otherwise comes from what the target
     /// server last handed out (see [`Dpop::accept_nonce`])
+    ///
+    /// # Example
+    /// ```no_run
+    /// use http::Method;
+    /// use volga_oauth_client::{ClientError, Dpop};
+    ///
+    /// # fn run(dpop: &Dpop, access_token: &str) -> Result<(), ClientError> {
+    /// let proof = dpop
+    ///     .proof(&Method::POST, "https://api.example.com/orders")
+    ///     .with_access_token(access_token)
+    ///     .with_nonce("eyJ7S_zG.eyJH0-Z.HX4w-7v")
+    ///     .sign()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_nonce(mut self, nonce: &'a str) -> Self {
         self.nonce = Some(nonce);
         self

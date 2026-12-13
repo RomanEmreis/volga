@@ -220,6 +220,18 @@ impl Multipart {
 
     /// Overrides the multipart subtype (defaults to [`MultipartSubtype::FormData`]).
     /// No-op on incoming multiparts.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::Multipart;
+    /// use volga::multipart::{MultipartSubtype, Part};
+    ///
+    /// async fn handle() -> Multipart {
+    ///     Multipart::from_parts(vec![Part::text("greeting", "hi")])
+    ///         .with_subtype(MultipartSubtype::Mixed)
+    /// }
+    /// # let _ = handle;
+    /// ```
     pub fn with_subtype(mut self, new_subtype: MultipartSubtype) -> Self {
         if let MultipartInner::Outgoing {
             ref mut subtype, ..
@@ -255,6 +267,18 @@ impl Multipart {
 
     /// Overrides the auto-generated boundary. Validates per RFC 2046 Section 5.1.1.
     /// Errors if the boundary is malformed; no-op on incoming multiparts.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{Multipart, error::Error};
+    /// use volga::multipart::Part;
+    ///
+    /// async fn handle() -> Result<Multipart, Error> {
+    ///     Multipart::from_parts(vec![Part::text("greeting", "hi")])
+    ///         .with_boundary("volga-boundary-42")
+    /// }
+    /// # let _ = handle;
+    /// ```
     pub fn with_boundary(mut self, new_boundary: impl Into<Arc<str>>) -> Result<Self, Error> {
         let new_boundary = new_boundary.into();
         encoder::validate_boundary(&new_boundary)?;
@@ -273,7 +297,8 @@ impl Multipart {
     /// For byte-perfect passthrough, skip the [`Multipart`] extractor and forward
     /// the raw [`HttpBody`](crate::http::body::HttpBody).
     ///
-    /// Errors if called on an already-outgoing multipart.
+    /// # Errors
+    /// If the multipart is an outgoing one already.
     pub fn into_outgoing(self) -> Result<Self, Error> {
         let MultipartInner::Incoming {
             subtype,

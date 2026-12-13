@@ -45,8 +45,10 @@ pub const STALE_IF_ERROR: &str = "stale-if-error";
 pub const STALE_WHILE_REVALIDATE: &str = "stale-while-revalidate";
 
 /// Represents the HTTP [`Cache-Control`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control)
-/// header holds directives (instructions) in both requests and responses that control caching
-/// in browsers and shared caches (e.g., Proxies, CDNs).
+/// header, whose directives control caching in browsers and shared caches (e.g. proxies, CDNs).
+///
+/// The `with_*` methods keep the policy consistent: enabling a directive turns off the ones
+/// that contradict it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CacheControl {
     /// The `no-cache` response directive indicates that the response can be stored in caches,
@@ -197,19 +199,19 @@ impl CacheControl {
         Header::<Self>::from_static(value)
     }
 
-    /// Construct a typed header from bytes (validated).
+    /// Creates a typed header from bytes, validating them.
     #[inline]
     pub fn from_bytes(bytes: &[u8]) -> Result<Header<Self>, Error> {
         Header::<Self>::from_bytes(bytes)
     }
 
-    /// Wrap an owned raw HeaderValue (validated elsewhere).
+    /// Wraps an owned `HeaderValue`, which is valid by construction.
     #[inline]
     pub fn new(value: HeaderValue) -> Header<Self> {
         Header::<Self>::new(value)
     }
 
-    /// Wrap a borrowed raw HeaderValue (validated elsewhere).
+    /// Wraps a clone of a borrowed `HeaderValue`, which is valid by construction.
     #[inline]
     pub fn from_ref(value: &HeaderValue) -> Header<Self> {
         Header::<Self>::from_ref(value)
@@ -217,6 +219,14 @@ impl CacheControl {
 
     /// Enables `no-cache`: forces caches to validate with origin server before reuse.
     /// Disables `immutable`, since they contradict each other.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_no_cache();
+    /// assert_eq!(cache_control.to_string(), "no-cache");
+    /// ```
     pub fn with_no_cache(mut self) -> Self {
         self.no_cache = true;
         self.immutable = false;
@@ -225,6 +235,14 @@ impl CacheControl {
 
     /// Enables `no-store`: disables any form of caching.
     /// Clears `max-age` and `s-maxage`, which would otherwise allow caching.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(60).with_no_store();
+    /// assert_eq!(cache_control.to_string(), "no-store");
+    /// ```
     pub fn with_no_store(mut self) -> Self {
         self.no_store = true;
         self.max_age = None;
@@ -236,6 +254,14 @@ impl CacheControl {
 
     /// Sets `max-age`: how long the response is fresh in seconds.
     /// Disables `no-store` to allow caching.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_public().with_max_age(3600);
+    /// assert_eq!(cache_control.to_string(), "max-age=3600, public");
+    /// ```
     pub fn with_max_age(mut self, max_age: u32) -> Self {
         self.max_age = Some(max_age);
         self.no_store = false;
@@ -244,6 +270,14 @@ impl CacheControl {
 
     /// Sets `s-maxage`: max age for shared (e.g., proxy) caches.
     /// Disables `no-store`.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(60).with_s_max_age(600);
+    /// assert_eq!(cache_control.to_string(), "max-age=60, s-maxage=600");
+    /// ```
     pub fn with_s_max_age(mut self, s_max_age: u32) -> Self {
         self.s_max_age = Some(s_max_age);
         self.no_store = false;
@@ -252,6 +286,14 @@ impl CacheControl {
 
     /// Enables `must-revalidate`: once stale, the cache must validate.
     /// Disables `immutable`, which implies no validation.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(60).with_must_revalidate();
+    /// assert_eq!(cache_control.to_string(), "max-age=60, must-revalidate");
+    /// ```
     pub fn with_must_revalidate(mut self) -> Self {
         self.must_revalidate = true;
         self.immutable = false;
@@ -260,6 +302,14 @@ impl CacheControl {
 
     /// Enables `proxy-revalidate`: like `must-revalidate` but for shared caches.
     /// Disables `immutable`.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(60).with_proxy_revalidate();
+    /// assert_eq!(cache_control.to_string(), "max-age=60, proxy-revalidate");
+    /// ```
     pub fn with_proxy_revalidate(mut self) -> Self {
         self.proxy_revalidate = true;
         self.immutable = false;
@@ -268,6 +318,14 @@ impl CacheControl {
 
     /// Enables `public`: allows shared caches to store response.
     /// Disables `private`, which restricts to client-only.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_private().with_public();
+    /// assert_eq!(cache_control.to_string(), "public");
+    /// ```
     pub fn with_public(mut self) -> Self {
         self.public = true;
         self.private = false;
@@ -276,6 +334,14 @@ impl CacheControl {
 
     /// Enables `private`: only client (browser) may cache the response.
     /// Disables `public`.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_private().with_max_age(60);
+    /// assert_eq!(cache_control.to_string(), "max-age=60, private");
+    /// ```
     pub fn with_private(mut self) -> Self {
         self.private = true;
         self.public = false;
@@ -284,6 +350,14 @@ impl CacheControl {
 
     /// Enables `immutable`: response is guaranteed not to change.
     /// Disables `no-cache`, `must-revalidate`, `proxy-revalidate`.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(31536000).with_immutable();
+    /// assert_eq!(cache_control.to_string(), "max-age=31536000, immutable");
+    /// ```
     pub fn with_immutable(mut self) -> Self {
         self.immutable = true;
         self.no_cache = false;
@@ -295,6 +369,14 @@ impl CacheControl {
     /// Sets `stale-while-revalidate`: indicates that the cache could reuse a stale response
     /// while it revalidates it to a cache.
     /// Disables `no-store` to allow caching.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(60).with_stale_while_revalidate(30);
+    /// assert_eq!(cache_control.to_string(), "max-age=60, stale-while-revalidate=30");
+    /// ```
     pub fn with_stale_while_revalidate(mut self, age: u32) -> Self {
         self.stale_while_revalidate = Some(age);
         self.no_store = false;
@@ -306,6 +388,14 @@ impl CacheControl {
     /// Disables `no-store` to allow caching.
     ///
     /// Here, an error is considered any response with a status code of 500, 502, 503, or 504.
+    ///
+    /// # Example
+    /// ```
+    /// use volga::headers::CacheControl;
+    ///
+    /// let cache_control = CacheControl::default().with_max_age(60).with_stale_if_error(86400);
+    /// assert_eq!(cache_control.to_string(), "max-age=60, stale-if-error=86400");
+    /// ```
     pub fn with_stale_if_error(mut self, age: u32) -> Self {
         self.stale_if_error = Some(age);
         self.no_store = false;
@@ -386,13 +476,13 @@ impl CacheControl {
 }
 
 /// Represents a response caching data that is a composition of:
-/// [`ETag`](https://developer.mozilla.org/ru/docs/Web/HTTP/Headers/ETag),
+/// [`ETag`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/ETag),
 /// [`Last-Modified`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Last-Modified) and
 /// [`Cache-Control`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control)
 #[derive(Debug)]
 pub struct ResponseCaching {
     /// Represents
-    /// [`ETag`](https://developer.mozilla.org/ru/docs/Web/HTTP/Headers/ETag)
+    /// [`ETag`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/ETag)
     pub(crate) etag: ETag,
 
     /// Represents
@@ -446,13 +536,26 @@ impl ResponseCaching {
     /// Replaces the
     /// [`Cache-Control`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control)
     /// policy, leaving the `ETag` and the `Last-Modified` as they are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{error::Error, headers::{CacheControl, ResponseCaching}};
+    ///
+    /// # #[cfg(feature = "static-files")]
+    /// # fn run() -> Result<(), Error> {
+    /// let metadata = std::fs::metadata("static/index.html")?;
+    /// let caching = ResponseCaching::try_from(&metadata)?
+    ///     .with_cache_control(CacheControl::default().with_no_cache());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn with_cache_control(mut self, cache_control: CacheControl) -> Self {
         self.cache_control = cache_control;
         self
     }
 
-    /// Returns a [`ETag`](https://developer.mozilla.org/ru/docs/Web/HTTP/Headers/ETag) value as `&str`
+    /// Returns a [`ETag`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/ETag) value as `&str`
     #[inline]
     pub fn etag(&self) -> &str {
         self.etag.as_ref()

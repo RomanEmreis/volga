@@ -152,15 +152,15 @@ impl Endpoints {
 
         #[cfg(feature = "middleware")]
         if cors_enabled && method == Method::OPTIONS {
-            // OPTIONS path: treat CORS preflight specially
-            // (Only if it looks like a preflight request)
+            // A CORS preflight - an OPTIONS request with `Origin` and
+            // `Access-Control-Request-Method` - is answered by the endpoint of the method it
+            // asks about
             let origin_present = headers.contains_key(ORIGIN);
             let acrm = headers
                 .get(ACCESS_CONTROL_REQUEST_METHOD)
                 .and_then(|v| Method::from_bytes(v.as_bytes()).ok());
 
             if origin_present && let Some(target_method) = acrm {
-                // Check if the target method exists for this path
                 return endpoint_for(handlers, &target_method).map_or_else(
                     || FindResult::MethodNotFound(route_params.route.allowed_methods()),
                     |handler| {
@@ -176,7 +176,7 @@ impl Endpoints {
             }
         }
 
-        // Normal OPTIONS: keep existing behavior (likely 405 unless the user actually mapped OPTIONS)
+        // Any other OPTIONS request is routed as it is: `405` unless OPTIONS is mapped here
         endpoint_for(handlers, method).map_or_else(
             || FindResult::MethodNotFound(route_params.route.allowed_methods()),
             |handler| {

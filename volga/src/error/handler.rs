@@ -12,13 +12,11 @@ use hyper::Uri;
 
 use std::sync::Arc;
 
-/// Trait for types that represent a global error handler.
+/// A global error handler, as [`App::map_err`](crate::App::map_err) registers one.
 ///
-/// Instead of receiving the head of the request at error time (which would
-/// require cloning it on every request), an `ErrorHandler` pre-extracts
-/// whatever arguments it needs *before* the request is consumed and returns
-/// them as a type-erased [`ErasedErrorArgs`]. The extracted args are dropped
-/// on the happy path and invoked only if the handler returns an error.
+/// It reads the arguments it needs from the head of each request before the request is
+/// handed on, as an [`ErasedErrorArgs`]. They are dropped when the request succeeds and
+/// called with the error when it fails.
 pub trait ErrorHandler: Send + Sync {
     /// Extracts handler arguments from the head of the request before it is consumed.
     ///
@@ -26,23 +24,19 @@ pub trait ErrorHandler: Send + Sync {
     /// dropped if no error occurs, or invoked with the error if one does.
     fn extract(&self, head: &RequestHead<'_>) -> Box<dyn ErasedErrorArgs + Send>;
 
-    /// Returns whether this handler requires argument extraction from the head of the request.
+    /// Returns whether [`extract`](Self::extract) has to run for each request.
     ///
-    /// When `false`, the framework skips the `Box<dyn ErasedErrorArgs>`
-    /// allocation entirely and stores nothing. Overridden to `false`
-    /// by the default error handler to eliminate a per-request heap allocation on
-    /// the happy path.
+    /// A handler that reads nothing from the request returns `false`, and nothing is kept for
+    /// it. The default error handler does.
     #[inline]
     fn needs_parts_extraction(&self) -> bool {
         true
     }
 }
 
-/// Type-erased, pre-extracted error handler arguments.
+/// The arguments an [`ErrorHandler`] read from a request, kept for the case the request fails.
 ///
-/// Produced by [`ErrorHandler::extract`] before the request is consumed.
-/// Stores the handler closure and its already-extracted arguments so that
-/// `parts.clone()` is never needed on the hot path.
+/// Produced by [`ErrorHandler::extract`] before the request is handed on.
 pub trait ErasedErrorArgs: Send {
     /// Invokes the error handler with the given error.
     fn call(self: Box<Self>, err: Error) -> BoxFuture<'static, HttpResult>;

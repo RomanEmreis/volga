@@ -29,7 +29,7 @@ impl Field {
             .ok_or(MultipartError::missing_file_name())
     }
 
-    /// Get the full field data as text.
+    /// Returns the full field data as text.
     ///
     ///> See also [`multer::Field::text`]
     #[inline]

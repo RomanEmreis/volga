@@ -202,6 +202,15 @@ impl Part {
     }
 
     /// Overrides the Content-Type header.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::headers::{ContentType, Header};
+    /// use volga::multipart::Part;
+    ///
+    /// let part = Part::text("notes", "# Notes")
+    ///     .with_content_type(Header::<ContentType>::from_static("text/markdown"));
+    /// ```
     pub fn with_content_type(mut self, ct: Header<ContentType>) -> Self {
         self.content_type = Some(ct);
         self
@@ -212,6 +221,14 @@ impl Part {
     /// # Panics
     /// if `name` or `filename` contains bytes that are invalid in an HTTP header value.
     /// For untrusted input, use [`Part::try_with_disposition`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::multipart::Part;
+    ///
+    /// let part = Part::text("notes", "hello")
+    ///     .with_disposition("notes", Some("notes.txt"));
+    /// ```
     pub fn with_disposition(self, name: &str, filename: Option<&str>) -> Self {
         self.try_with_disposition(name, filename)
             .expect(INVALID_HEADER_BYTES_MSG)
@@ -225,12 +242,30 @@ impl Part {
 
     /// Sets the Content-Disposition header verbatim - for cases not covered by the
     /// form-data builder (RFC 5987 encoding, alternative dispositions, etc).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::headers::{ContentDisposition, Header};
+    /// use volga::multipart::Part;
+    ///
+    /// let part = Part::text("report", "...")
+    ///     .with_disposition_raw(Header::<ContentDisposition>::from_static("attachment; filename=\"report.txt\""));
+    /// ```
     pub fn with_disposition_raw(mut self, cd: Header<ContentDisposition>) -> Self {
         self.content_disposition = Some(cd);
         self
     }
 
-    /// Appends a typed header. The `extra` map is allocated lazily on first call.
+    /// Appends a typed header.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::headers::{ContentLanguage, Header};
+    /// use volga::multipart::Part;
+    ///
+    /// let part = Part::text("greeting", "hallo")
+    ///     .with_header(Header::<ContentLanguage>::from_static("de"));
+    /// ```
     pub fn with_header<T: FromHeaders>(mut self, header: Header<T>) -> Self {
         let map = self.extra.get_or_insert_with(HeaderMap::new);
         let name = header.name();
@@ -240,6 +275,15 @@ impl Part {
 
     /// Appends a raw header - escape hatch for one-off headers that don't have
     /// a dedicated marker type.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::headers::{HeaderName, HeaderValue};
+    /// use volga::multipart::Part;
+    ///
+    /// let part = Part::text("greeting", "hi")
+    ///     .with_header_raw(HeaderName::from_static("x-part-id"), HeaderValue::from_static("1"));
+    /// ```
     pub fn with_header_raw(
         mut self,
         name: crate::headers::HeaderName,

@@ -73,21 +73,68 @@ impl_compressor!(brotli, BrotliEncoder, Level::Precise(4));
 impl_compressor!(zstd, ZstdEncoder, Level::Default);
 
 impl App {
-    /// Registers a middleware that applies a default compression algorithm
+    /// Registers a middleware that compresses the responses of every route.
+    ///
+    /// The encoding is the one the client prefers in `Accept-Encoding` among those volga can
+    /// produce (`brotli`, `gzip`, `deflate` or `zstd`, as the `compression-*` features enable them). A request without `Accept-Encoding` gets its response as it is; one
+    /// whose `Accept-Encoding` names none of them is answered `406 Not Acceptable`, with the
+    /// encodings there are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ok};
+    ///
+    /// let mut app = App::new();
+    /// app.use_compression();
+    ///
+    /// app.map_get("/report", || async { ok!("a long report...") });
+    /// ```
     pub fn use_compression(&mut self) -> &mut Self {
         self.wrap(make_compression_fn)
     }
 }
 
 impl<'a> RouteGroup<'a> {
-    /// Registers a middleware that applies a default compression algorithm for this group of routes
+    /// Registers a middleware that compresses the responses of every route of this group.
+    ///
+    /// The encoding is the one the client prefers in `Accept-Encoding` among those volga can
+    /// produce (`brotli`, `gzip`, `deflate` or `zstd`, as the `compression-*` features enable them). A request without `Accept-Encoding` gets its response as it is; one
+    /// whose `Accept-Encoding` names none of them is answered `406 Not Acceptable`, with the
+    /// encodings there are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ok};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.group("/reports", |api| {
+    ///     api.with_compression();
+    ///     api.map_get("/daily", || async { ok!("a long report...") });
+    /// });
+    /// ```
     pub fn with_compression(&mut self) -> &mut Self {
         self.attach(make_compression_fn)
     }
 }
 
 impl<'a> Route<'a> {
-    /// Registers a middleware that applies a default compression algorithm for this route
+    /// Registers a middleware that compresses the responses of this route.
+    ///
+    /// The encoding is the one the client prefers in `Accept-Encoding` among those volga can
+    /// produce (`brotli`, `gzip`, `deflate` or `zstd`, as the `compression-*` features enable them). A request without `Accept-Encoding` gets its response as it is; one
+    /// whose `Accept-Encoding` names none of them is answered `406 Not Acceptable`, with the
+    /// encodings there are.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ok};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_get("/report", || async { ok!("a long report...") })
+    ///     .with_compression();
+    /// ```
     pub fn with_compression(self) -> Self {
         self.wrap(make_compression_fn)
     }

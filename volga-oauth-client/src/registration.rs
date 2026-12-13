@@ -77,6 +77,16 @@ impl RegistrationClient {
     }
 
     /// Creates a registration client with the given configuration
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga_oauth_client::{ClientConfig, RegistrationClient};
+    ///
+    /// let registration = RegistrationClient::with_config(
+    ///     ClientConfig::new().with_timeout(Duration::from_secs(5)),
+    /// );
+    /// ```
     pub fn with_config(config: ClientConfig) -> Self {
         Self {
             transport: Transport::new(config),
@@ -87,6 +97,13 @@ impl RegistrationClient {
     /// Attaches the initial access token sent as a `Bearer` credential
     /// with the registration request (RFC 7591 Section 3), for servers that do
     /// not allow open registration
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::RegistrationClient;
+    ///
+    /// let registration = RegistrationClient::new().with_initial_access_token("initial-access-token");
+    /// ```
     pub fn with_initial_access_token(mut self, token: impl Into<String>) -> Self {
         self.initial_access_token = Some(token.into());
         self

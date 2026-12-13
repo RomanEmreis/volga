@@ -1,6 +1,6 @@
 //! Macros for SSE (Server Sent Events) responses
 
-/// Produces `OK 200` response with SSE (Server-Sent Events) stream body
+/// Produces a `200 OK` response with SSE (Server-Sent Events) stream body
 #[macro_export]
 #[cfg(feature = "http2")]
 macro_rules! sse {
@@ -24,7 +24,7 @@ macro_rules! sse {
     };
 }
 
-/// Produces `OK 200` response with SSE (Server-Sent Events) stream body
+/// Produces a `200 OK` response with SSE (Server-Sent Events) stream body
 #[macro_export]
 #[cfg(all(not(feature = "http2"), feature = "http1"))]
 macro_rules! sse {

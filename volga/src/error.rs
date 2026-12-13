@@ -455,13 +455,13 @@ impl Error {
         (!headers.is_empty()).then_some(headers)
     }
 
-    /// Check if the status is within 500-599.
+    /// Returns `true` if the status is a server error (500-599).
     #[inline]
     pub fn is_server_error(&self) -> bool {
         self.status.is_server_error()
     }
 
-    /// Check if the status is within 400-499.
+    /// Returns `true` if the status is a client error (400-499).
     #[inline]
     pub fn is_client_error(&self) -> bool {
         self.status.is_client_error()

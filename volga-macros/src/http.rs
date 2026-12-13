@@ -33,19 +33,19 @@ pub(super) fn expand_http_header(
                 ::volga::headers::Header::<#struct_name>::from_static(value)
             }
 
-            /// Construct a typed header from bytes (validated).
+            /// Creates a typed header from bytes, validating them.
             #[inline]
             pub fn from_bytes(bytes: &[u8]) -> Result<::volga::headers::Header<#struct_name>, ::volga::error::Error> {
                 ::volga::headers::Header::<#struct_name>::from_bytes(bytes)
             }
 
-            /// Wrap an owned raw HeaderValue (validated elsewhere).
+            /// Wraps an owned `HeaderValue`, which is valid by construction.
             #[inline]
             pub fn new(value: ::volga::headers::HeaderValue) -> ::volga::headers::Header<#struct_name> {
                 ::volga::headers::Header::<#struct_name>::new(value)
             }
 
-            /// Wrap a borrowed raw HeaderValue (validated elsewhere).
+            /// Wraps a clone of a borrowed `HeaderValue`, which is valid by construction.
             #[inline]
             pub fn from_ref(value: &::volga::headers::HeaderValue) -> ::volga::headers::Header<#struct_name> {
                 ::volga::headers::Header::<#struct_name>::from_ref(value)

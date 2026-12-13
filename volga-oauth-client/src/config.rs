@@ -64,6 +64,14 @@ impl ClientConfig {
     }
 
     /// Sets the total timeout for a single request
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga_oauth_client::ClientConfig;
+    ///
+    /// let config = ClientConfig::new().with_timeout(Duration::from_secs(5));
+    /// ```
     #[inline]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -72,6 +80,13 @@ impl ClientConfig {
 
     /// Sets the maximum number of redirects followed per request;
     /// `0` disables redirects entirely
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga_oauth_client::ClientConfig;
+    ///
+    /// let config = ClientConfig::new().with_max_redirects(0);
+    /// ```
     #[inline]
     pub fn with_max_redirects(mut self, max_redirects: u8) -> Self {
         self.max_redirects = max_redirects;

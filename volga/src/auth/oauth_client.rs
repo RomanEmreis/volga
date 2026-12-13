@@ -124,6 +124,16 @@ impl OAuthConfig {
     /// (`/.well-known/oauth-authorization-server`) and falls back to OpenID
     /// Connect Discovery (`/.well-known/openid-configuration`) when the
     /// former is not served.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let mut app = App::new()
+    ///     .with_oauth(|oauth| oauth.with_issuer("https://auth.example.com"));
+    ///
+    /// app.use_oauth();
+    /// ```
     pub fn with_issuer(mut self, issuer: impl Into<String>) -> Self {
         self.issuer = Some(issuer.into());
         self
@@ -191,6 +201,19 @@ impl OAuthConfig {
     ///
     /// A token with an unknown `kid` triggers a refresh - the cooldown
     /// keeps a flood of such tokens from hammering the issuer.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga::App;
+    ///
+    /// let mut app = App::new()
+    ///     .with_oauth(|oauth| oauth
+    ///         .with_issuer("https://auth.example.com")
+    ///         .with_refresh_cooldown(Duration::from_secs(30)));
+    ///
+    /// app.use_oauth();
+    /// ```
     pub fn with_refresh_cooldown(mut self, cooldown: Duration) -> Self {
         self.refresh_cooldown = cooldown;
         self
@@ -203,6 +226,19 @@ impl OAuthConfig {
     /// `kid` would stay trusted until an unrelated unknown-`kid` token
     /// happened to trigger a refresh. While the issuer is unreachable the
     /// stale set keeps serving.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga::App;
+    ///
+    /// let mut app = App::new()
+    ///     .with_oauth(|oauth| oauth
+    ///         .with_issuer("https://auth.example.com")
+    ///         .with_max_key_age(Duration::from_secs(300)));
+    ///
+    /// app.use_oauth();
+    /// ```
     pub fn with_max_key_age(mut self, max_age: Duration) -> Self {
         self.max_key_age = max_age;
         self

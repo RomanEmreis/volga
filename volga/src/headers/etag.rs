@@ -196,7 +196,7 @@ impl ETag {
         })
     }
 
-    /// Parse raw ETag header value: `"..."` or `W/"..."` only.
+    /// Parses a raw ETag header value; only `"..."` and `W/"..."` are accepted.
     #[inline]
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, Error> {
         let raw = raw.as_ref();
@@ -242,19 +242,19 @@ impl ETag {
         Header::<Self>::from_static(value)
     }
 
-    /// Construct a typed header from bytes (validated).
+    /// Creates a typed header from bytes, validating them.
     #[inline]
     pub fn from_bytes(bytes: &[u8]) -> Result<Header<Self>, Error> {
         Header::<Self>::from_bytes(bytes)
     }
 
-    /// Wrap an owned raw HeaderValue (validated elsewhere).
+    /// Wraps an owned `HeaderValue`, which is valid by construction.
     #[inline]
     pub fn new(value: HeaderValue) -> Header<Self> {
         Header::<Self>::new(value)
     }
 
-    /// Wrap a borrowed raw HeaderValue (validated elsewhere).
+    /// Wraps a clone of a borrowed `HeaderValue`, which is valid by construction.
     #[inline]
     pub fn from_ref(value: &HeaderValue) -> Header<Self> {
         Header::<Self>::from_ref(value)
@@ -345,7 +345,6 @@ pub(crate) fn parse_etag_ref(raw: &str) -> Result<ETagRef<'_>, Error> {
 #[inline]
 fn validate_tag(tag: &str) -> Result<(), Error> {
     if tag.is_empty() {
-        // pick your error ctor
         return Err(Error::client_error("ETag tag is empty"));
     }
 

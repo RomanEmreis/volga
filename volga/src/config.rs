@@ -38,6 +38,14 @@ impl App {
     /// # Panics
     ///
     /// Panics if no default config file is found or if the config fails to load or parse.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// // reads `app_config.toml` or `app_config.json` from the working directory
+    /// let app = App::new().with_default_config();
+    /// ```
     pub fn with_default_config(self) -> Self {
         let path = builder::get_default_file().unwrap_or_else(|| {
             panic!(

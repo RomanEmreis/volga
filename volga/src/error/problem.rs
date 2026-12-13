@@ -19,7 +19,10 @@ use crate::routing::{Route, RouteGroup};
 /// See [`Problem`]
 pub type ProblemDetails = Problem<HashMap<String, Value>>;
 
-/// Represents an error response in the [Problem Details](https://datatracker.ietf.org/doc/html/rfc7807) format
+/// Represents an error response in the [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) format
+///
+/// Returned as the `Err` of a handler, it answers with its own status and itself as the
+/// `application/problem+json` body.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
@@ -27,7 +30,7 @@ pub type ProblemDetails = Problem<HashMap<String, Value>>;
     deserialize = "E: Deserialize<'de> + Default"
 ))]
 pub struct Problem<E = HashMap<String, Value>> {
-    /// A URI reference [RFC3986](https://www.rfc-editor.org/rfc/rfc9457) that identifies the problem type.
+    /// A URI reference ([RFC 3986](https://www.rfc-editor.org/rfc/rfc3986)) that identifies the problem type.
     #[serde(rename = "type")]
     pub r#type: String,
 
@@ -119,7 +122,19 @@ impl<E: Serialize> IntoError for Problem<E> {
 }
 
 impl Problem {
-    /// Adds a param to the problem details
+    /// Adds an extension member to the problem details
+    ///
+    /// # Panics
+    /// If `value` cannot be serialized to JSON.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::error::Problem;
+    ///
+    /// let problem = Problem::new(409)
+    ///     .with_detail("the slot is taken")
+    ///     .add_param("slot", 42);
+    /// ```
     #[inline]
     pub fn add_param<K, V>(mut self, name: K, value: V) -> Self
     where
@@ -133,7 +148,19 @@ impl Problem {
 }
 
 impl<E: Default> Problem<E> {
-    /// Creates a new [`Problem`] details
+    /// Creates problem details for `status`, with the `type` and `title` it implies: a link to
+    /// the status in RFC 9110 and its canonical reason phrase.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, error::ProblemDetails};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_get("/orders/{id}", |id: u64| async move {
+    ///     Err::<(), _>(ProblemDetails::new(404).with_detail(format!("order {id} not found")))
+    /// });
+    /// ```
     #[inline]
     pub fn new(status: u16) -> Self {
         let title = StatusCode::from_u16(status)
@@ -151,7 +178,15 @@ impl<E: Default> Problem<E> {
         }
     }
 
-    /// Sets the type of the problem
+    /// Sets the type of the problem, a URI reference that identifies it
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::error::ProblemDetails;
+    ///
+    /// let problem = ProblemDetails::new(403)
+    ///     .with_type("https://example.com/probs/out-of-credit");
+    /// ```
     #[inline]
     pub fn with_type(mut self, t: impl Into<String>) -> Self {
         self.r#type = t.into();
@@ -159,20 +194,44 @@ impl<E: Default> Problem<E> {
     }
 
     /// Sets the title of the problem
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::error::ProblemDetails;
+    ///
+    /// let problem = ProblemDetails::new(403)
+    ///     .with_title("You do not have enough credit");
+    /// ```
     #[inline]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
     }
 
-    /// Sets the detail of the problem
+    /// Sets the detail of the problem, an explanation of this occurrence
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::error::ProblemDetails;
+    ///
+    /// let problem = ProblemDetails::new(403)
+    ///     .with_detail("Your current balance is 30, but that costs 50");
+    /// ```
     #[inline]
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
-    /// Sets the instance of the problem
+    /// Sets the instance of the problem, a URI reference that identifies this occurrence
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::error::ProblemDetails;
+    ///
+    /// let problem = ProblemDetails::new(403)
+    ///     .with_instance("/account/12345/msgs/abc");
+    /// ```
     #[inline]
     pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
         self.instance = Some(instance.into());
@@ -180,6 +239,20 @@ impl<E: Default> Problem<E> {
     }
 
     /// Sets the extensions of the problem
+    ///
+    /// # Example
+    /// ```no_run
+    /// use serde::Serialize;
+    /// use volga::error::Problem;
+    ///
+    /// #[derive(Default, Serialize)]
+    /// struct Credit {
+    ///     balance: u32,
+    /// }
+    ///
+    /// let problem = Problem::<Credit>::new(403)
+    ///     .with_extensions(Credit { balance: 30 });
+    /// ```
     #[inline]
     pub fn with_extensions(mut self, extensions: E) -> Self {
         self.extensions = extensions;

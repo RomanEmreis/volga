@@ -26,19 +26,19 @@ macro_rules! headers {
                     $crate::headers::Header::<$struct_name>::from_static(value)
                 }
 
-                /// Construct a typed header from bytes (validated).
+                /// Creates a typed header from bytes, validating them.
                 #[inline]
                 pub fn from_bytes(bytes: &[u8]) -> Result<$crate::headers::Header<$struct_name>, $crate::error::Error> {
                     $crate::headers::Header::<$struct_name>::from_bytes(bytes)
                 }
 
-                /// Wrap an owned raw HeaderValue (validated elsewhere).
+                /// Wraps an owned `HeaderValue`, which is valid by construction.
                 #[inline]
                 pub fn new(value: $crate::headers::HeaderValue) -> $crate::headers::Header<$struct_name> {
                     $crate::headers::Header::<$struct_name>::new(value)
                 }
 
-                /// Wrap a borrowed raw HeaderValue (validated elsewhere).
+                /// Wraps a clone of a borrowed `HeaderValue`, which is valid by construction.
                 #[inline]
                 pub fn from_ref(value: &$crate::headers::HeaderValue) -> $crate::headers::Header<$struct_name> {
                     $crate::headers::Header::<$struct_name>::from_ref(value)

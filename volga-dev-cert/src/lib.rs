@@ -28,7 +28,6 @@ pub const DEV_CERT_NAMES: &[&str] = &["localhost", "0.0.0.0"];
 pub fn generate(names: impl Into<Vec<String>>) -> Result<()> {
     let names = names.into();
 
-    // Validate that names are not empty
     if names.is_empty() {
         return Err(Error::other("Certificate names cannot be empty"));
     }

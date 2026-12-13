@@ -176,7 +176,21 @@ impl Default for CorsConfig {
 }
 
 impl CorsConfig {
-    /// Specifies optional CORS Policy name
+    /// Names this CORS policy.
+    ///
+    /// A route or a route group selects a named policy with `cors_with(name)`; a policy
+    /// without a name is the application's default one.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ok};
+    ///
+    /// let mut app = App::new()
+    ///     .with_cors(|cors| cors.with_name("public").with_any_origin());
+    ///
+    /// app.map_get("/status", || async { ok!() })
+    ///     .cors_with("public");
+    /// ```
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -358,21 +372,29 @@ impl CorsConfig {
     /// Disallows credentials in CORS requests.
     ///
     /// Default: disallowed.
-    pub fn without_credentials(mut self) -> Self {
-        self.allow_credentials = false;
-        self
-    }
-
-    /// Configures CORS whether include a `Vary` HTTP header
-    ///
-    /// Default value: `true`
     ///
     /// # Example
     /// ```no_run
     /// use volga::http::CorsConfig;
     ///
     /// let config = CorsConfig::default()
-    ///     .without_vary_header();
+    ///     .without_credentials();
+    /// ```
+    pub fn without_credentials(mut self) -> Self {
+        self.allow_credentials = false;
+        self
+    }
+
+    /// Includes the `Vary` header in CORS responses.
+    ///
+    /// Default: included.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::http::CorsConfig;
+    ///
+    /// let config = CorsConfig::default()
+    ///     .with_vary_header();
     /// ```
     pub fn with_vary_header(mut self) -> Self {
         self.include_vary = true;
@@ -382,6 +404,14 @@ impl CorsConfig {
     /// Omits the `Vary` header from CORS responses.
     ///
     /// Default: included.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::http::CorsConfig;
+    ///
+    /// let config = CorsConfig::default()
+    ///     .without_vary_header();
+    /// ```
     pub fn without_vary_header(mut self) -> Self {
         self.include_vary = false;
         self
@@ -764,9 +794,18 @@ impl App {
         self.set_cors(config(CorsConfig::default()))
     }
 
-    /// Configures a web server with specified CORS configuration
+    /// Adds a CORS policy: the default one, or a named one if it has a
+    /// [`name`](CorsConfig::with_name).
     ///
     /// Default: `None`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, http::CorsConfig};
+    ///
+    /// let app = App::new()
+    ///     .set_cors(CorsConfig::default().with_origins(["https://example.com"]));
+    /// ```
     pub fn set_cors(mut self, mut config: CorsConfig) -> Self {
         match config.name.take() {
             Some(name) => self.cors.insert_named(name, config),

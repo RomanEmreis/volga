@@ -2,7 +2,6 @@
 
 use crate::error::Error;
 
-// Re-exporting HeaderMap, HeaderValue and some headers from hyper
 pub use hyper::{
     HeaderMap,
     header::{

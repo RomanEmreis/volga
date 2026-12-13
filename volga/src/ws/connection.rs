@@ -34,7 +34,9 @@ use tokio_tungstenite::{
     tungstenite::protocol::{Role, WebSocketConfig},
 };
 
-/// Represents the extractor for establishing WebSockets connections
+/// The extractor of a WebSocket handshake.
+///
+/// The `with_*` methods configure the connection; [`on`](Self::on) upgrades it.
 pub struct WebSocketConnection {
     config: WebSocketConfig,
     /// Pre-extracted error handler args, produced before request parts are consumed.
@@ -56,6 +58,20 @@ impl WebSocketConnection {
     /// Sets the read buffer capacity.
     ///
     /// Default: 128KiB
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_read_buffer_size(64 * 1024)
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_read_buffer_size(mut self, size: usize) -> Self {
         self.config.read_buffer_size = size;
         self
@@ -70,6 +86,20 @@ impl WebSocketConnection {
     /// It is often more optimal to allow them to buffer a little, hence the default value.
     ///
     /// Note: [`flush`](futures_util::SinkExt::flush) will always fully write the buffer regardless.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_write_buffer_size(0)
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_write_buffer_size(mut self, size: usize) -> Self {
         self.config.write_buffer_size = size;
         self
@@ -86,6 +116,20 @@ impl WebSocketConnection {
     ///
     /// Note: Should always be at least [`with_write_buffer_size`](Self::with_write_buffer_size)
     /// + 1 message and probably a little more depending on error handling strategy.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_max_write_buffer_size(1024 * 1024)
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_max_write_buffer_size(mut self, max: usize) -> Self {
         self.config.max_write_buffer_size = max;
         self
@@ -94,6 +138,20 @@ impl WebSocketConnection {
     /// Sets the maximum message size
     ///
     /// Default: 64 MiB
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_max_message_size(1024 * 1024)
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_max_message_size(mut self, max: usize) -> Self {
         self.config.max_message_size = Some(max);
         self
@@ -102,6 +160,20 @@ impl WebSocketConnection {
     /// Sets the maximum frame size
     ///
     /// Default: 16 MiB
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_max_frame_size(64 * 1024)
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_max_frame_size(mut self, max: usize) -> Self {
         self.config.max_frame_size = Some(max);
         self
@@ -110,6 +182,20 @@ impl WebSocketConnection {
     /// Accepts unmasked frames from the peer.
     ///
     /// Default: rejected.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_accept_unmasked_frames()
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_accept_unmasked_frames(mut self) -> Self {
         self.config.accept_unmasked_frames = true;
         self
@@ -118,14 +204,45 @@ impl WebSocketConnection {
     /// Rejects unmasked frames from the peer.
     ///
     /// Default: rejected.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.without_accept_unmasked_frames()
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn without_accept_unmasked_frames(mut self) -> Self {
         self.config.accept_unmasked_frames = false;
         self
     }
 
-    /// Sets the protocols known by the server.
+    /// Sets the subprotocols the server speaks.
+    ///
+    /// The first of them, in this order, that the client offers in `Sec-WebSocket-Protocol`
+    /// is the one the connection takes.
     ///
     /// Default: empty list
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, ws::{WebSocket, WebSocketConnection}};
+    ///
+    /// let mut app = App::new();
+    ///
+    /// app.map_conn("/ws", |conn: WebSocketConnection| async move {
+    ///     conn.with_protocols(["graphql-transport-ws"])
+    ///         .on(|ws: WebSocket| async move {
+    ///             // handle the connection
+    ///         })
+    /// });
+    /// ```
     pub fn with_protocols<const N: usize>(mut self, known: [&'static str; N]) -> Self {
         if let Some(sec_websocket_protocol) = self
             .sec_websocket_protocol
@@ -141,7 +258,8 @@ impl WebSocketConnection {
         self
     }
 
-    /// Upgrades a connection and call a mapped `handler` with the stream.
+    /// Upgrades the connection and calls `func` with the [`WebSocket`] once the handshake
+    /// completes.
     pub fn on<F, Fut>(self, func: F) -> HttpResult
     where
         F: FnOnce(WebSocket) -> Fut + Send + 'static,
@@ -289,7 +407,6 @@ impl WebSocketConnection {
             None
         };
 
-        // use remove instead of get
         let on_upgrade = parts
             .extensions
             .get::<OnUpgrade>()

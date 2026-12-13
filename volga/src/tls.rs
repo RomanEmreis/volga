@@ -111,17 +111,17 @@ pub struct RedirectionConfig {
 pub struct HstsConfig {
     /// Specifies whether include a `preload` to HSTS header
     ///
-    /// Default: `true`
+    /// Default: `false`
     preload: bool,
 
-    /// Specifies whether include an ` includeSubDomains ` to HSTS header
+    /// Specifies whether include an `includeSubDomains` to HSTS header
     ///
-    /// Default: `true`
+    /// Default: `false`
     include_sub_domains: bool,
 
     /// Max age for HSTS header in seconds.
     ///
-    /// Default: 2592000 (30 days)
+    /// Default: 31536000 (1 year)
     #[cfg_attr(feature = "config", serde(deserialize_with = "deser_duration_secs"))]
     max_age: Duration,
 
@@ -196,7 +196,7 @@ impl Default for HstsConfig {
         Self {
             preload: false,
             include_sub_domains: false,
-            max_age: Duration::from_secs(DEFAULT_MAX_AGE), // 30 days = 2,592,000 seconds
+            max_age: Duration::from_secs(DEFAULT_MAX_AGE),
             exclude_hosts: Vec::new(),
         }
     }
@@ -238,10 +238,18 @@ impl fmt::Display for HstsConfig {
 impl HstsConfig {
     /// Enables `preload` in the HSTS header.
     ///
-    /// ## Panics
+    /// # Panics
     /// if `max_age` is less than 1 year (31,536,000 seconds).
     ///
     /// Default: disabled.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_hsts(|hsts| hsts.with_preload()));
+    /// ```
     pub fn with_preload(mut self) -> Self {
         assert!(
             validate_max_age(self.max_age),
@@ -255,6 +263,14 @@ impl HstsConfig {
     /// Disables `preload` in the HSTS header.
     ///
     /// Default: disabled.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_hsts(|hsts| hsts.without_preload()));
+    /// ```
     pub fn without_preload(mut self) -> Self {
         self.preload = false;
         self
@@ -263,6 +279,14 @@ impl HstsConfig {
     /// Enables `includeSubDomains` in the HSTS header.
     ///
     /// Default: disabled.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_hsts(|hsts| hsts.with_sub_domains()));
+    /// ```
     pub fn with_sub_domains(mut self) -> Self {
         self.include_sub_domains = true;
         self
@@ -271,6 +295,14 @@ impl HstsConfig {
     /// Disables `includeSubDomains` in the HSTS header.
     ///
     /// Default: disabled.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_hsts(|hsts| hsts.without_sub_domains()));
+    /// ```
     pub fn without_sub_domains(mut self) -> Self {
         self.include_sub_domains = false;
         self
@@ -278,11 +310,20 @@ impl HstsConfig {
 
     /// Configures `max_age` for HSTS header
     ///
-    /// ## Panics
+    /// # Panics
     ///
     /// Panics if `max_age` is less than 1 year (31,536,000 seconds) and `preload` is enabled.
     ///
     /// Default: 1 year (31,536,000 seconds)
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_hsts(|hsts| hsts.with_max_age(Duration::from_secs(63_072_000))));
+    /// ```
     pub fn with_max_age(mut self, max_age: Duration) -> Self {
         assert!(
             !self.preload || validate_max_age(max_age),
@@ -301,6 +342,14 @@ impl HstsConfig {
     /// and a trailing dot are ignored as well.
     ///
     /// Default: empty list
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_hsts(|hsts| hsts.with_exclude_hosts(["localhost", "127.0.0.1"])));
+    /// ```
     pub fn with_exclude_hosts<I, S>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -405,7 +454,16 @@ impl TlsConfig {
         }
     }
 
-    /// Sets the cert and key files with default names from the specified folder
+    /// Sets the cert and key files with default names, `cert.pem` and `key.pem`, from the
+    /// specified folder
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// // reads `tls/cert.pem` and `tls/key.pem`
+    /// let app = App::new().with_tls(|tls| tls.set_pem("tls"));
+    /// ```
     pub fn set_pem(mut self, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         self.key = path.join(KEY_FILE_NAME);
@@ -413,13 +471,31 @@ impl TlsConfig {
         self
     }
 
-    /// Configure the path to the certificate
+    /// Sets the path to the certificate file
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tls(|tls| tls
+    ///     .with_cert_path("/etc/volga/fullchain.pem")
+    ///     .with_key_path("/etc/volga/privkey.pem"));
+    /// ```
     pub fn with_cert_path(mut self, path: impl AsRef<Path>) -> Self {
         self.cert = path.as_ref().into();
         self
     }
 
-    /// Configure the path to the private key
+    /// Sets the path to the private key file
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tls(|tls| tls
+    ///     .with_cert_path("/etc/volga/fullchain.pem")
+    ///     .with_key_path("/etc/volga/privkey.pem"));
+    /// ```
     pub fn with_key_path(mut self, path: impl AsRef<Path>) -> Self {
         self.key = path.as_ref().into();
         self
@@ -428,6 +504,14 @@ impl TlsConfig {
     /// Configures the trust anchor for optional TLS client authentication.
     ///
     /// Default: `None`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_optional_client_auth("/etc/volga/client-ca.pem"));
+    /// ```
     pub fn with_optional_client_auth(mut self, path: impl AsRef<Path>) -> Self {
         self.client_auth = ClientAuth::Optional(path.as_ref().into());
         self
@@ -436,6 +520,14 @@ impl TlsConfig {
     /// Configures the trust anchor for required TLS client authentication.
     ///
     /// Default: `None`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new()
+    ///     .with_tls(|tls| tls.with_required_client_auth("/etc/volga/client-ca.pem"));
+    /// ```
     pub fn with_required_client_auth(mut self, path: impl AsRef<Path>) -> Self {
         self.client_auth = ClientAuth::Required(path.as_ref().into());
         self
@@ -444,12 +536,30 @@ impl TlsConfig {
     /// Configures web server to redirect HTTP requests to HTTPS
     ///
     /// Default: `false`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tls(|tls| tls.with_https_redirection());
+    /// ```
     pub fn with_https_redirection(mut self) -> Self {
         self.https_redirection_config.enabled = true;
         self
     }
 
     /// Configures the port for HTTP listener that redirects to HTTPS
+    ///
+    /// Default: `7879`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_tls(|tls| tls
+    ///     .with_https_redirection()
+    ///     .with_http_port(8080));
+    /// ```
     pub fn with_http_port(mut self, port: u16) -> Self {
         self.https_redirection_config.http_port = port;
         self
@@ -461,7 +571,7 @@ impl TlsConfig {
     /// Default values:
     /// - preload: `false`
     /// - include_sub_domains: `false`
-    /// - max-age: 30 days (2,592,000 seconds)
+    /// - max-age: 1 year (31,536,000 seconds)
     /// - exclude_hosts: empty list
     ///
     /// # Example
@@ -482,10 +592,18 @@ impl TlsConfig {
     /// Configures HSTS header
     ///
     /// Default values:
-    /// - preload: `true`
-    /// - include_sub_domains: `true`
-    /// - max-age: 30 days (2,592,000 seconds)
+    /// - preload: `false`
+    /// - include_sub_domains: `false`
+    /// - max-age: 1 year (31,536,000 seconds)
     /// - exclude_hosts: empty list
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, tls::{HstsConfig, TlsConfig}};
+    ///
+    /// let tls = TlsConfig::new().set_hsts(HstsConfig::default().with_sub_domains());
+    /// let app = App::new().set_tls(tls);
+    /// ```
     pub fn set_hsts(mut self, hsts_config: HstsConfig) -> Self {
         self.hsts_config = hsts_config;
         self
@@ -693,6 +811,13 @@ impl App {
     /// Configures a web server with a specified TLS configuration
     ///
     /// Default: `None`
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, tls::TlsConfig};
+    ///
+    /// let app = App::new().set_tls(TlsConfig::from_pem("tls"));
+    /// ```
     pub fn set_tls(mut self, config: TlsConfig) -> Self {
         self.tls_config = Some(config);
         self
@@ -704,7 +829,7 @@ impl App {
     /// Default values:
     /// - preload: `false`
     /// - include_sub_domains: `false`
-    /// - max-age: 30 days (2,592,000 seconds)
+    /// - max-age: 1 year (31,536,000 seconds)
     /// - exclude_hosts: empty list
     ///
     /// # Example
@@ -731,7 +856,7 @@ impl App {
     /// Default values:
     /// - preload: `false`
     /// - include_sub_domains: `false`
-    /// - max-age: 30 days (2,592,000 seconds)
+    /// - max-age: 1 year (31,536,000 seconds)
     /// - exclude_hosts: empty list
     ///
     /// # Example

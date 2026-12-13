@@ -1,6 +1,5 @@
 //! Base HTTP tools
 
-// Re-exporting HTTP status codes, headers, method and etc. from hyper/http
 pub use hyper::{
     StatusCode,
     http::{Method, Uri, Version},

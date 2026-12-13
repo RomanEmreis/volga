@@ -538,6 +538,13 @@ impl App {
     /// - `Limit::Unlimited` - disables the body size check completely
     ///
     /// Default: 5 MB
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_body_limit(Limit::Limited(1024 * 1024));
+    /// ```
     pub fn with_body_limit(mut self, limit: Limit<usize>) -> Self {
         self.body_limit = limit.into();
         self
@@ -546,6 +553,13 @@ impl App {
     /// Disables a request body limit
     ///
     /// A route group or a route can still set a limit of its own.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().without_body_limit();
+    /// ```
     pub fn without_body_limit(mut self) -> Self {
         self.body_limit = RequestBodyLimit::Disabled;
         self
@@ -565,6 +579,13 @@ impl App {
     /// each accepted connection.
     ///
     /// Default: *enabled*. See [`App::without_no_delay`] to turn it off.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_no_delay();
+    /// ```
     pub fn with_no_delay(mut self) -> Self {
         self.no_delay = true;
         self
@@ -576,6 +597,13 @@ impl App {
     /// described in [`App::with_no_delay`].
     ///
     /// Default: `TCP_NODELAY` is *enabled*.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().without_no_delay();
+    /// ```
     pub fn without_no_delay(mut self) -> Self {
         self.no_delay = false;
         self
@@ -613,6 +641,13 @@ impl App {
     /// Default (debug): *enabled*
     ///
     /// Default (release): *disabled*
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().without_greeter();
+    /// ```
     pub fn without_greeter(mut self) -> Self {
         self.show_greeter = false;
         self
@@ -623,6 +658,13 @@ impl App {
     /// Default (debug): *enabled*
     ///
     /// Default (release): *disabled*
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// let app = App::new().with_greeter();
+    /// ```
     pub fn with_greeter(mut self) -> Self {
         self.show_greeter = true;
         self
@@ -633,10 +675,19 @@ impl App {
     /// This limit controls the total size (in bytes) of all headers for a single HTTP/2 request.
     ///
     /// # Parameters
-    /// - `limit` - a [`Limit<u32>`]:
-    ///   - `Limit::Default` - uses the framework default (recommended)
-    ///   - `Limit::Limited(n)` - enforces an explicit upper bound
-    ///   - `Limit::Unlimited` - **panics** to catch misconfiguration early.
+    /// - `Limit::Default` - uses the framework default (recommended)
+    /// - `Limit::Limited(n)` - enforces an explicit upper bound
+    /// - `Limit::Unlimited` - not allowed: an HTTP/2 header list always has a limit
+    ///
+    /// # Panics
+    /// If `size` is `Limit::Unlimited`, or `Limit::Limited(n)` with `n` above `u32::MAX`.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_max_header_list_size(Limit::Limited(16 * 1024));
+    /// ```
     pub fn with_max_header_list_size(mut self, size: Limit<usize>) -> Self {
         self.max_header_size = match size {
             Limit::Limited(size) => {
@@ -671,6 +722,13 @@ impl App {
     ///
     /// If not set, the framework relies on the underlying HTTP implementation
     /// defaults.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_max_header_count(Limit::Limited(64));
+    /// ```
     pub fn with_max_header_count(mut self, count: Limit<usize>) -> Self {
         self.max_header_count = count;
         self
@@ -684,6 +742,13 @@ impl App {
     /// - `Default`: No explicit limit is enforced.
     /// - `Limited(n)`: At most `n` concurrent connections are allowed.
     /// - `Unlimited`: Disables connection limiting entirely.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, Limit};
+    ///
+    /// let app = App::new().with_max_connections(Limit::Limited(10_000));
+    /// ```
     pub fn with_max_connections(mut self, count: Limit<usize>) -> Self {
         self.max_connections = count;
         self
@@ -706,12 +771,10 @@ impl App {
     /// steps has the whole timeout. Past its preface an HTTP/2 connection is not timed: its
     /// requests are frames on a connection that has already been set up.
     ///
-    /// hyper keeps one timer per connection and resets it for each request head. In a
-    /// plain-text HTTP/1 benchmark at about a million requests a second the timeout cost 2.8%
-    /// of the throughput, about 280 ns of server time per request (hyper 1.13.1, tokio 1.54);
-    /// a server that does more work per request loses a smaller share. A server behind a proxy
-    /// that bounds slow clients itself, or one whose clients keep idle connections open for
-    /// longer, can turn it off with `Limit::Unlimited`.
+    /// The timeout costs about 280 ns per request: 2.8% of the throughput of a plain-text
+    /// HTTP/1 benchmark at a million requests a second, and a smaller share for handlers that
+    /// do more work. A server behind a proxy that bounds slow clients itself, or one whose
+    /// clients keep idle connections open for longer, can turn it off with `Limit::Unlimited`.
     ///
     /// Available with the `http1` or the `tls` feature. A server built with `http2` and
     /// `tls` but without `http1` applies it to the TLS handshake and the HTTP/2 preface.
