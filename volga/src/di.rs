@@ -23,21 +23,26 @@
 //! an [`RwLock`](std::sync::RwLock), an atomic - and changes it through `&self`. See [`Dc`]
 //! for an example.
 //!
+//! A value a middleware computes for handlers, such as a session, goes into a slot: registered
+//! with [`App::add_scoped_slot`], filled through [`Slot<T>`], read as [`Dc<T>`].
+//!
 //! [`App::run`] checks the registrations before it starts. It refuses to start on a
 //! dependency cycle, on a service depending on one nobody registered, and on a handler or a
 //! middleware taking [`Dc<T>`] of a `T` nobody registered - which would otherwise answer
 //! `500` on every request that reached it. `Option<Dc<T>>` takes a service that may not be
-//! registered. A service resolved while a request runs - through `HttpContext::resolve` or
-//! the [`Container`] itself - cannot be seen at startup.
+//! registered. It refuses a misused slot as well (see [`Slot`]). A service resolved while a
+//! request runs - through `HttpContext::resolve`, `HttpContext::extract` or the
+//! [`Container`] itself - cannot be seen at startup.
 
 use super::{App, error::Error};
 use std::{borrow::Cow, sync::Arc};
 pub use {
-    self::dc::Dc,
+    self::{dc::Dc, slot::Slot},
     volga_di::{Container, ContainerBuilder, Dependencies, GenericFactory, Inject},
 };
 
 pub mod dc;
+mod slot;
 
 /// Dependency injection errors
 pub mod error {
@@ -235,6 +240,42 @@ impl App {
     /// ```
     pub fn add_scoped<T: Inject + 'static>(&mut self) -> &mut Self {
         self.container.register_scoped::<T>();
+        self
+    }
+
+    /// Registers a slot for `T`: a value per request that a middleware fills through
+    /// [`Slot<T>`] and handlers read as [`Dc<T>`].
+    ///
+    /// The container never builds `T`, so [`App::run`] refuses to start if a registered
+    /// service depends on it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use volga::{App, di::{Dc, Slot}, error::Error, headers::HttpHeaders, ok};
+    ///
+    /// struct Session {
+    ///     user: String,
+    /// }
+    ///
+    /// async fn load_session(headers: &HttpHeaders) -> Result<Session, Error> {
+    ///     // a round trip to the database
+    /// #   let _ = headers;
+    /// #   Ok(Session { user: "alice".into() })
+    /// }
+    ///
+    /// let mut app = App::new();
+    /// app.add_scoped_slot::<Session>();
+    ///
+    /// # #[cfg(feature = "middleware")]
+    /// app.with(|headers: HttpHeaders, slot: Slot<Session>, next| async move {
+    ///     slot.fill(load_session(&headers).await?)?;
+    ///     next.await
+    /// });
+    ///
+    /// app.map_get("/me", |session: Dc<Session>| async move { ok!("{}", session.user) });
+    /// ```
+    pub fn add_scoped_slot<T: Send + Sync + 'static>(&mut self) -> &mut Self {
+        self.container.register_scoped_slot::<T>();
         self
     }
 

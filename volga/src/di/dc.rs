@@ -93,6 +93,12 @@ impl<T: Send + Sync> Deref for Dc<T> {
 }
 
 impl<T: Send + Sync> Dc<T> {
+    /// Wraps an instance the container already shares
+    #[inline]
+    pub(super) fn from_arc(instance: Arc<T>) -> Self {
+        Self(instance)
+    }
+
     /// Unwraps the inner [`Arc`]
     #[inline]
     pub fn into_inner(self) -> Arc<T> {

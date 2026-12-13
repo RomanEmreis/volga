@@ -101,21 +101,54 @@ pub struct Dependencies {
     list: Vec<Dependency>,
 }
 
-/// One declared dependency: the service's type, and its name for reports
+/// One declared dependency: the service's type, its name for reports, and whether it is
+/// filled rather than resolved
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Dependency {
     pub(crate) id: TypeId,
     pub(crate) name: &'static str,
+    pub(crate) fills: bool,
+}
+
+impl Dependency {
+    #[inline]
+    fn of<T: 'static>(fills: bool) -> Self {
+        Self {
+            id: TypeId::of::<T>(),
+            name: std::any::type_name::<T>(),
+            fills,
+        }
+    }
 }
 
 impl Dependencies {
     /// Declares that injecting this type resolves `T` from the container
     #[inline]
     pub fn add<T: Send + Sync + 'static>(&mut self) {
-        self.list.push(Dependency {
-            id: TypeId::of::<T>(),
-            name: std::any::type_name::<T>(),
-        });
+        self.list.push(Dependency::of::<T>(false));
+    }
+
+    /// Declares a fill of the slot of `T`, so that
+    /// [`validate`](crate::ContainerBuilder::validate) reports `T` if it is not registered as
+    /// a slot.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_di::ContainerBuilder;
+    ///
+    /// struct Session;
+    ///
+    /// let mut builder = ContainerBuilder::new();
+    /// builder.register_scoped_factory(|| Session);
+    ///
+    /// builder.require("session middleware", |deps| deps.fills::<Session>());
+    ///
+    /// // `Session` is built, not filled
+    /// assert!(builder.validate().is_err());
+    /// ```
+    #[inline]
+    pub fn fills<T: Send + Sync + 'static>(&mut self) {
+        self.list.push(Dependency::of::<T>(true));
     }
 
     /// Collects what `T` declares

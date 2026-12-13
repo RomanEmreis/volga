@@ -51,8 +51,7 @@ type ResolverFn = Arc<dyn Fn(&Container) -> Result<ArcService, Error> + Send + S
 /// A dynamic wrapper for object in DI container
 type ArcService = Arc<dyn Any + Send + Sync>;
 
-/// A scope's own instance of a scoped service, filled the first time the service is
-/// resolved in that scope
+/// A scope's instance of a scoped service, built on first resolve, or the value of a slot
 type ScopedCell = OnceLock<Result<ArcService, Error>>;
 
 /// Represents a service registered with a specific lifetime in DI container
@@ -64,6 +63,9 @@ pub(crate) enum ServiceEntry {
     /// then, which nothing can observe: only `build` turns a builder's entries into a
     /// container.
     Scoped(usize, ResolverFn),
+    /// A slot's cell index, numbered with the scoped services. Filled through
+    /// [`Container::fill`], never built
+    Slot(usize),
     Transient(ResolverFn),
 }
 
@@ -176,6 +178,8 @@ impl Drop for Constructing {
 struct Declared {
     name: &'static str,
     dependencies: Vec<Dependency>,
+    /// Registered as a slot: declares nothing, filled from outside
+    slot: bool,
 }
 
 /// Something outside the container that resolves services from it, and what it resolves,
@@ -301,6 +305,9 @@ impl ContainerBuilder {
     /// [`require`](Self::require) declares is checked the same way: a type it names that
     /// nothing registered is reported, once, with everything that resolves it.
     ///
+    /// It also reports a service depending on a slot, and a type filled through
+    /// [`Dependencies::fills`] that is registered, but not as a slot.
+    ///
     /// # Errors
     /// Returns a [`ValidationError`] listing every problem found.
     ///
@@ -338,38 +345,37 @@ impl ContainerBuilder {
             };
 
             for dependency in &declared.dependencies {
-                let issue = Issue::Missing {
-                    service: name,
-                    dependency: dependency.name,
+                let issue = match self.declared.get(&dependency.id) {
+                    None => Issue::Missing {
+                        service: name,
+                        dependency: dependency.name,
+                    },
+                    Some(target) if target.slot => Issue::SlotDependency {
+                        service: name,
+                        slot: dependency.name,
+                    },
+                    Some(_) => continue,
                 };
 
-                if !self.declared.contains_key(&dependency.id) && !issues.contains(&issue) {
+                if !issues.contains(&issue) {
                     issues.push(issue);
                 }
             }
         }
 
-        // One issue per type nobody registered, naming everything that resolves it: a
-        // forgotten registration is usually resolved in more than one place
-        let mut unregistered = Vec::<(Dependency, Vec<Cow<'static, str>>)>::new();
+        // One issue per type, naming everything that resolves or fills it: a forgotten
+        // registration is usually resolved in more than one place
+        let mut unregistered = Vec::new();
+        let mut not_slots = Vec::new();
         for required in &self.required {
             for dependency in &required.dependencies {
-                if self.declared.contains_key(&dependency.id) {
-                    continue;
-                }
+                let found = match self.declared.get(&dependency.id) {
+                    None => &mut unregistered,
+                    Some(declared) if dependency.fills && !declared.slot => &mut not_slots,
+                    Some(_) => continue,
+                };
 
-                let index = unregistered
-                    .iter()
-                    .position(|(missing, _)| missing.id == dependency.id)
-                    .unwrap_or_else(|| {
-                        unregistered.push((*dependency, Vec::new()));
-                        unregistered.len() - 1
-                    });
-
-                let consumers = &mut unregistered[index].1;
-                if !consumers.contains(&required.consumer) {
-                    consumers.push(required.consumer.clone());
-                }
+                Self::report(found, dependency, required);
             }
         }
 
@@ -380,10 +386,41 @@ impl ContainerBuilder {
             }
         }));
 
+        issues.extend(
+            not_slots
+                .into_iter()
+                .map(|(dependency, consumers)| Issue::NotSlot {
+                    service: dependency.name,
+                    consumers,
+                }),
+        );
+
         if issues.is_empty() {
             Ok(())
         } else {
             Err(ValidationError::new(issues))
+        }
+    }
+
+    /// Adds the consumer of `required` to the consumers `dependency` is reported with in
+    /// `found`, once
+    fn report(
+        found: &mut Vec<(Dependency, Vec<Cow<'static, str>>)>,
+        dependency: &Dependency,
+        required: &Required,
+    ) {
+        let consumer = &required.consumer;
+        let index = found
+            .iter()
+            .position(|(reported, _)| reported.id == dependency.id)
+            .unwrap_or_else(|| {
+                found.push((*dependency, Vec::new()));
+                found.len() - 1
+            });
+
+        let consumers = &mut found[index].1;
+        if !consumers.contains(consumer) {
+            consumers.push(consumer.clone());
         }
     }
 
@@ -436,6 +473,7 @@ impl ContainerBuilder {
             Declared {
                 name: std::any::type_name::<T>(),
                 dependencies,
+                slot: false,
             },
         );
     }
@@ -443,12 +481,12 @@ impl ContainerBuilder {
     /// Build a DI container
     #[inline]
     pub fn build(mut self) -> Container {
-        // Number the scoped registrations here rather than as they are made: registering
-        // a type again replaces its entry, which would leave a hole in the numbering
+        // Number the scoped registrations and slots here, not as they are made: registering
+        // a type again replaces its entry and would leave a hole
         let mut len = 0;
         for entry in self.services.values_mut() {
-            if let ServiceEntry::Scoped(slot, _) = entry {
-                *slot = len;
+            if let ServiceEntry::Scoped(index, _) | ServiceEntry::Slot(index) = entry {
+                *index = len;
                 len += 1;
             }
         }
@@ -499,6 +537,44 @@ impl ContainerBuilder {
         );
 
         self.declare::<T>(Dependencies::of::<T>());
+    }
+
+    /// Register a slot for `T`: a scoped cell the container never builds, filled once per
+    /// scope through [`Container::fill`].
+    ///
+    /// Resolving `T` returns the value, or [`Error::NotFilled`] and leaves the slot empty, so
+    /// an early read does not keep a later fill out.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_di::ContainerBuilder;
+    ///
+    /// struct Session {
+    ///     user: &'static str,
+    /// }
+    ///
+    /// let mut builder = ContainerBuilder::new();
+    /// builder.register_scoped_slot::<Session>();
+    /// let container = builder.build();
+    ///
+    /// let scope = container.create_scope();
+    /// scope.fill(Session { user: "alice" })?;
+    ///
+    /// assert_eq!(scope.resolve_shared::<Session>()?.user, "alice");
+    /// # Ok::<(), volga_di::error::Error>(())
+    /// ```
+    pub fn register_scoped_slot<T: Send + Sync + 'static>(&mut self) {
+        self.services
+            .insert(TypeId::of::<T>(), ServiceEntry::Slot(0));
+
+        self.declared.insert(
+            TypeId::of::<T>(),
+            Declared {
+                name: std::any::type_name::<T>(),
+                dependencies: Vec::new(),
+                slot: true,
+            },
+        );
     }
 
     /// Register a transient service constructed by `factory`, whose arguments are its
@@ -596,8 +672,12 @@ impl Container {
     pub fn resolve<T: Send + Sync + Clone + 'static>(&self) -> Result<T, Error> {
         match self.get_service_entry::<T>()? {
             ServiceEntry::Transient(r) => self.construct::<T>(r).map(Arc::unwrap_or_clone),
-            ServiceEntry::Scoped(slot, r) => self
-                .scoped_instance::<T>(*slot, r)
+            ServiceEntry::Scoped(index, r) => self
+                .scoped_instance::<T>(*index, r)
+                .and_then(Self::downcast_ref::<T>)
+                .cloned(),
+            ServiceEntry::Slot(index) => self
+                .filled::<T>(*index)
                 .and_then(Self::downcast_ref::<T>)
                 .cloned(),
             ServiceEntry::Singleton(instance) => Self::downcast_ref::<T>(instance).cloned(),
@@ -615,11 +695,34 @@ impl Container {
     pub fn resolve_shared<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         match self.get_service_entry::<T>()? {
             ServiceEntry::Transient(r) => self.construct::<T>(r),
-            ServiceEntry::Scoped(slot, r) => self
-                .scoped_instance::<T>(*slot, r)
+            ServiceEntry::Scoped(index, r) => self
+                .scoped_instance::<T>(*index, r)
+                .and_then(Self::downcast_shared::<T>),
+            ServiceEntry::Slot(index) => self
+                .filled::<T>(*index)
                 .and_then(Self::downcast_shared::<T>),
             ServiceEntry::Singleton(instance) => Self::downcast_shared::<T>(instance),
         }
+    }
+
+    /// Fills this scope's slot of `T` and returns the value as resolving `T` returns it (see
+    /// [`ContainerBuilder::register_scoped_slot`]).
+    ///
+    /// # Errors
+    /// [`Error::AlreadyFilled`] if the slot is filled in this scope already, and `value` is
+    /// dropped; [`Error::NotRegistered`] if `T` is not registered; [`Error::NotSlot`] if it is
+    /// registered, but not as a slot.
+    #[inline]
+    pub fn fill<T: Send + Sync + 'static>(&self, value: T) -> Result<Arc<T>, Error> {
+        let ServiceEntry::Slot(index) = self.get_service_entry::<T>()? else {
+            return Err(Error::NotSlot(std::any::type_name::<T>()));
+        };
+
+        let cell = self.cell::<T>(*index)?;
+        let value = Arc::new(value);
+        cell.set(Ok(Arc::clone(&value) as ArcService))
+            .map(|()| value)
+            .map_err(|_| Error::AlreadyFilled(std::any::type_name::<T>()))
     }
 
     /// Identifies the registrations this container resolves out of: the same for every scope
@@ -652,21 +755,35 @@ impl Container {
             .map_err(|_| Error::ResolveFailed(std::any::type_name::<T>()))
     }
 
+    /// This scope's cell at `index`, of a scoped service or a slot
+    #[inline]
+    fn cell<T: 'static>(&self, index: usize) -> Result<&ScopedCell, Error> {
+        // A scope holds a cell at every index its map hands out: a miss is a bug in `build`,
+        // reported rather than a panic
+        self.scoped
+            .as_deref()
+            .and_then(|cells| cells.get(index))
+            .ok_or_else(|| Error::ResolveFailed(std::any::type_name::<T>()))
+    }
+
+    /// What this scope's slot at `index` holds. An empty slot stays empty: caching the error
+    /// would keep a later fill out
+    #[inline]
+    fn filled<T: 'static>(&self, index: usize) -> Result<&ArcService, Error> {
+        match self.cell::<T>(index)?.get() {
+            Some(result) => result.as_ref().map_err(|err| *err),
+            None => Err(Error::NotFilled(std::any::type_name::<T>())),
+        }
+    }
+
     /// This scope's instance of a scoped service, built the first time it is asked for
     #[inline]
     fn scoped_instance<T: 'static>(
         &self,
-        slot: usize,
+        index: usize,
         resolver_fn: &ResolverFn,
     ) -> Result<&ArcService, Error> {
-        // Every scope is built from the map this entry came from, so it holds a cell at
-        // every index that map hands out. A miss would be a bug in `build` rather than a
-        // state a caller can reach - reported as a failed resolution, not a panic
-        let cell = self
-            .scoped
-            .as_deref()
-            .and_then(|cells| cells.get(slot))
-            .ok_or_else(|| Error::ResolveFailed(std::any::type_name::<T>()))?;
+        let cell = self.cell::<T>(index)?;
 
         let result = match cell.get() {
             Some(result) => result,
@@ -1653,5 +1770,241 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&shared, &from_scope));
         assert_eq!(SINGLETON_CLONES.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Session(&'static str);
+
+    fn container_with_a_slot() -> Container {
+        let mut builder = ContainerBuilder::new();
+        builder.register_scoped_slot::<Session>();
+        builder.build()
+    }
+
+    #[test]
+    fn it_resolves_a_slot_as_it_was_filled() {
+        let scope = container_with_a_slot().create_scope();
+
+        let filled = scope.fill(Session("alice")).unwrap();
+
+        let shared = scope.resolve_shared::<Session>().unwrap();
+        assert!(Arc::ptr_eq(&filled, &shared));
+        assert_eq!(scope.resolve::<Session>().unwrap(), Session("alice"));
+    }
+
+    #[test]
+    fn it_leaves_a_slot_empty_when_it_is_resolved_before_it_is_filled() {
+        let scope = container_with_a_slot().create_scope();
+
+        assert!(matches!(
+            scope.resolve_shared::<Session>(),
+            Err(Error::NotFilled(name)) if name == type_name::<Session>()
+        ));
+        assert!(matches!(
+            scope.resolve::<Session>(),
+            Err(Error::NotFilled(_))
+        ));
+
+        scope.fill(Session("alice")).unwrap();
+
+        assert_eq!(scope.resolve::<Session>().unwrap(), Session("alice"));
+    }
+
+    #[test]
+    fn it_refuses_to_fill_a_slot_twice() {
+        let scope = container_with_a_slot().create_scope();
+        scope.fill(Session("alice")).unwrap();
+
+        let again = scope.fill(Session("bob"));
+
+        assert!(matches!(
+            again,
+            Err(Error::AlreadyFilled(name)) if name == type_name::<Session>()
+        ));
+        assert_eq!(scope.resolve::<Session>().unwrap(), Session("alice"));
+    }
+
+    #[test]
+    fn it_lets_one_of_two_threads_fill_a_slot() {
+        let scope = container_with_a_slot().create_scope();
+        let barrier = std::sync::Barrier::new(2);
+
+        let filled = std::thread::scope(|s| {
+            let fills = ["alice", "bob"].map(|user| {
+                let (scope, barrier) = (&scope, &barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    scope.fill(Session(user)).ok()
+                })
+            });
+            fills.map(|fill| fill.join().unwrap())
+        });
+
+        let ([Some(won), None] | [None, Some(won)]) = filled else {
+            panic!("a slot was filled other than once: {filled:?}");
+        };
+        assert!(Arc::ptr_eq(
+            &won,
+            &scope.resolve_shared::<Session>().unwrap()
+        ));
+    }
+
+    #[test]
+    fn it_gives_each_scope_a_slot_of_its_own() {
+        let container = container_with_a_slot();
+        let scope = container.create_scope();
+        scope.fill(Session("alice")).unwrap();
+
+        assert!(container.create_scope().resolve::<Session>().is_err());
+        assert!(scope.create_scope().resolve::<Session>().is_err());
+        assert!(container.resolve::<Session>().is_err());
+
+        // A clone of a scope is the same scope
+        assert_eq!(
+            scope.clone().resolve::<Session>().unwrap(),
+            Session("alice")
+        );
+    }
+
+    #[test]
+    fn it_numbers_slots_with_the_scoped_services() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_scoped_default::<First>();
+        builder.register_scoped_slot::<Session>();
+        builder.register_scoped_default::<Second>();
+        let scope = builder.build().create_scope();
+
+        let first = scope.resolve_shared::<First>().unwrap();
+        scope.fill(Session("alice")).unwrap();
+        let second = scope.resolve_shared::<Second>().unwrap();
+
+        assert!(Arc::ptr_eq(
+            &first,
+            &scope.resolve_shared::<First>().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &second,
+            &scope.resolve_shared::<Second>().unwrap()
+        ));
+        assert_eq!(scope.resolve::<Session>().unwrap(), Session("alice"));
+    }
+
+    #[test]
+    fn it_refuses_to_fill_a_type_the_container_builds() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_singleton(Left);
+        builder.register_scoped_default::<First>();
+        builder.register_transient_default::<Second>();
+        let scope = builder.build().create_scope();
+
+        assert!(matches!(scope.fill(Left), Err(Error::NotSlot(_))));
+        assert!(matches!(scope.fill(First(7)), Err(Error::NotSlot(_))));
+        assert!(matches!(
+            scope.fill(Second),
+            Err(Error::NotSlot(name)) if name == type_name::<Second>()
+        ));
+        assert!(matches!(
+            scope.fill(Unregistered),
+            Err(Error::NotRegistered(_))
+        ));
+
+        // A scoped service is still built as registered, not taken from the refused fill
+        assert_eq!(scope.resolve_shared::<First>().unwrap().0, 0);
+    }
+
+    #[test]
+    fn it_replaces_a_slot_registered_again() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_scoped_slot::<Session>();
+        builder.register_scoped_factory(|| Session("built"));
+        builder.register_scoped_factory(|| Left);
+        builder.register_scoped_slot::<Left>();
+        let scope = builder.build().create_scope();
+
+        assert!(matches!(
+            scope.fill(Session("filled")),
+            Err(Error::NotSlot(_))
+        ));
+        assert_eq!(scope.resolve::<Session>().unwrap(), Session("built"));
+        assert!(scope.fill(Left).is_ok());
+    }
+
+    #[test]
+    fn it_validates_consumers_filling_and_resolving_a_slot() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_scoped_slot::<Session>();
+        builder.require("session middleware", |deps| deps.fills::<Session>());
+        builder.require("`GET /me`", |deps| deps.add::<Session>());
+
+        assert_eq!(builder.validate(), Ok(()));
+    }
+
+    #[test]
+    fn it_reports_a_service_depending_on_a_slot() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_scoped_slot::<Session>();
+        builder.register_scoped_factory(|_: Shared<Session>| Ok(Left));
+        builder.register_transient_factory(|_: Shared<Session>| Ok(Right));
+
+        let err = builder.validate().unwrap_err();
+        assert_eq!(
+            err.issues(),
+            [
+                Issue::SlotDependency {
+                    service: type_name::<Left>(),
+                    slot: type_name::<Session>(),
+                },
+                Issue::SlotDependency {
+                    service: type_name::<Right>(),
+                    slot: type_name::<Session>(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn it_reports_a_type_consumers_fill_that_is_not_a_slot_once_with_everything_that_fills_it() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_scoped_factory(|| Session("built"));
+        builder.require("`GET /a`", |deps| {
+            deps.fills::<Session>();
+            deps.fills::<Session>();
+        });
+        builder.require("`GET /b`", |deps| deps.fills::<Session>());
+        builder.require("`GET /c`", |deps| deps.add::<Session>());
+
+        let err = builder.validate().unwrap_err();
+        assert_eq!(
+            err.issues(),
+            [Issue::NotSlot {
+                service: type_name::<Session>(),
+                consumers: vec!["`GET /a`".into(), "`GET /b`".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn it_reports_a_fill_of_a_type_nobody_registered_before_fills_of_types_that_are_not_slots() {
+        let mut builder = ContainerBuilder::new();
+        builder.register_singleton(Left);
+        builder.require("`GET /`", |deps| {
+            deps.fills::<Left>();
+            deps.fills::<Unregistered>();
+        });
+
+        let err = builder.validate().unwrap_err();
+        assert_eq!(
+            err.issues(),
+            [
+                Issue::Unregistered {
+                    dependency: type_name::<Unregistered>(),
+                    consumers: vec!["`GET /`".into()],
+                },
+                Issue::NotSlot {
+                    service: type_name::<Left>(),
+                    consumers: vec!["`GET /`".into()],
+                },
+            ]
+        );
     }
 }

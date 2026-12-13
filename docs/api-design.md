@@ -302,33 +302,31 @@ Asynchronous work belongs to a middleware. The extensions of a request are not e
 direction: they hold the request scope and the container, and a user's value would sit next to
 them. Neither is the head that holds them: a middleware changes the headers through the methods
 of `HttpRequestMut` and replaces the body with `map_body`, or with `try_map_body_async` when it
-reads the body first. A value is handed over through a scoped service instead, which there is one of per request,
-and which `App::run` checks at startup:
+reads the body first. A value is handed over through a slot instead, filled once per request by a
+middleware and read as `Dc<T>` (#272):
 
 ```rust
-#[derive(Default)]
-struct SessionSlot(OnceLock<Session>);
+app.add_scoped_slot::<Session>();
 
-app.add_scoped_default::<SessionSlot>();
-
-app.with(async |cookies: Cookies, db: Dc<Db>, slot: Dc<SessionSlot>, next: Next| {
-    slot.0.set(db.session(&cookies).await?).ok();
+app.with(async |cookies: Cookies, db: Dc<Db>, slot: Slot<Session>, next: Next| {
+    slot.fill(db.session(&cookies).await?)?;
     next.await
 });
 
-impl FromRequestHead for Session {
-    fn from_head(head: &RequestHead<'_>) -> Result<Self, Error> {
-        let slot: Dc<SessionSlot> = head.extract()?;
-        slot.0.get().cloned().ok_or_else(unauthorized)
-    }
-
-    fn dependencies(deps: &mut Dependencies) {
-        deps.add::<SessionSlot>();
-    }
-}
+app.map_get("/me", async |session: Dc<Session>| ok!("{}", session.user));
 ```
 
-Whether the container should fill such a slot itself is the question of #272.
+Why a slot is its own registration rather than a scoped service filled before its first read:
+
+- A read before the fill is an error and leaves the slot empty. A scoped default would let an
+  early reader, such as a global `Option<Dc<T>>`, break the fill further down.
+- A second fill is an error: an earlier reader may hold the first value.
+- A type is either built or filled. `App::run` refuses a fill of a type registered otherwise and a
+  service depending on a slot, which may be empty when the service is built.
+- Scoped only. A value for the whole app is a singleton, or a `tokio::sync::OnceCell` singleton
+  filled with `get_or_try_init`: a slot filled by the first request would decide for all.
+
+A value read straight from the request needs none of this: it is a `FromRequestHead` of its own.
 
 Built-in positional types are taken bare (`|id: u64|`). A user type that reads the path is taken
 as `Path<T>`, so the call site names the source, which a bare `id: OrderId` does not.
