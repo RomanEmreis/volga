@@ -141,11 +141,6 @@ impl<'a> RequestHead<'a> {
 /// through [`RequestHead::extract`]. It leaves the body alone, so a handler can take a body
 /// extractor next to it. Next to a path extractor it can still read the path parameters.
 ///
-/// Reading the head is synchronous. Asynchronous work, such as loading a session row, goes to
-/// a middleware, which hands its result over through a scoped service: with the `di` feature,
-/// one instance per request that the middleware fills through `Dc<T>` and this trait reads
-/// the same way.
-///
 /// # Example
 /// ```no_run
 /// use volga::{App, HttpResult, Json, error::Error, ok};

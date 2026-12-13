@@ -468,3 +468,56 @@ async fn it_starts_when_the_route_taking_a_service_nobody_registered_is_mapped_a
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn it_refuses_to_start_on_a_service_depending_on_a_slot() {
+    let mut app = App::new().without_greeter();
+    app.add_scoped_slot::<A>();
+    app.add_scoped_factory(|_: Dc<A>| Ok(B));
+
+    let message = startup_error(app).await.to_string();
+    let (a, b) = (std::any::type_name::<A>(), std::any::type_name::<B>());
+    assert!(
+        message.contains(&format!("`{b}` depends on `{a}`, a slot")),
+        "{message}"
+    );
+}
+
+#[cfg(feature = "middleware")]
+#[tokio::test]
+async fn it_refuses_to_start_on_middleware_filling_a_type_that_is_not_a_slot() {
+    use volga::{di::Slot, middleware::Next};
+
+    let mut app = App::new().without_greeter();
+    app.add_scoped_factory(|| A);
+    app.with(|_: Slot<A>, next: Next| next);
+    app.map_get("/", || async { "ok" })
+        .filter(|_: Slot<A>| true);
+
+    let message = startup_error(app).await.to_string();
+    assert!(
+        message.contains(&format!(
+            "`{}` is not registered as a slot, and is filled by global `with`, `filter` on `GET /`",
+            std::any::type_name::<A>()
+        )),
+        "{message}"
+    );
+}
+
+#[cfg(feature = "middleware")]
+#[tokio::test]
+async fn it_refuses_to_start_on_middleware_filling_a_slot_nobody_registered() {
+    use volga::{di::Slot, middleware::Next};
+
+    let mut app = App::new().without_greeter();
+    app.with(|_: Slot<Unregistered>, next: Next| next);
+
+    let message = startup_error(app).await.to_string();
+    assert!(
+        message.contains(&format!(
+            "`{}` is not registered",
+            std::any::type_name::<Unregistered>()
+        )),
+        "{message}"
+    );
+}
