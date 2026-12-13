@@ -206,6 +206,14 @@ fn negotiate(accept_encoding: Header<AcceptEncoding>, http_result: HttpResult) -
 }
 
 fn compress(encoding: Encoding, http_result: HttpResult) -> HttpResult {
+    // A `206` is a slice of the representation as it is stored, and its `Content-Range`
+    // counts the bytes of that one: re-encoding it would send something no range names
+    if let Ok(response) = &http_result
+        && response.status() == StatusCode::PARTIAL_CONTENT
+    {
+        return http_result;
+    }
+
     if let Ok(response) = http_result {
         let (mut parts, body) = response.into_parts();
         parts.headers.remove(CONTENT_LENGTH);

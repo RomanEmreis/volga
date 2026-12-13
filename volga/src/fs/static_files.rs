@@ -118,15 +118,37 @@
 //! octet-equality of what is actually sent, and the compression middleware may re-encode the
 //! body after this server has set the header.
 //!
+//! # Ranges
+//!
+//! A file is served with `Accept-Ranges: bytes` and its `Content-Length`, and a `GET` for one
+//! range of it - `Range: bytes=0-1023`, `bytes=1024-` or `bytes=-512` - is answered `206` with
+//! that slice and a `Content-Range`, read from the offset the range starts at. That is what
+//! resuming a download and seeking in `<video>` or `<audio>` ask for. A range that starts
+//! past the end of the file is answered `416` with `Content-Range: bytes */<length>`.
+//!
+//! Anything else the request asks for is answered with the whole file, `200`, as RFC 9110
+//! Section 14.2 allows: more than one range, a unit other than `bytes`, a `Range` that does
+//! not parse, a `HEAD`, an empty file, and an `If-Range` that no longer describes the file.
+//!
+//! The conditional headers are read first, in the order RFC 9110 Section 13.2.2 sets:
+//! `If-Match` and `If-Unmodified-Since` answer `412` when they fail, `If-None-Match` and
+//! `If-Modified-Since` answer `304`, and only then is `Range` read. `If-Match` and `If-Range`
+//! compare entity tags strongly, and the tags here are weak (see below), so `If-Match` holds
+//! for `*` alone and `If-Range` holds for the `Last-Modified` date - which is what a browser
+//! resumes a download with when the tag it holds is weak.
+//!
+//! The compression middleware leaves a `206` as it is, since its `Content-Range` counts the
+//! bytes of the file. A whole file it compresses loses `Accept-Ranges` and `Content-Length`.
+//!
 //! [`ETagSource::Metadata`]: crate::headers::ETagSource::Metadata
 //! [`ETagSource::Content`]: crate::headers::ETagSource::Content
 //! [`CacheControl::ASSET`]: crate::headers::CacheControl::ASSET
 
 use crate::{
-    App, HttpResult,
+    App, HttpBody, HttpResult,
     app::{HostEnv, RolePolicy, warn},
     error::Error,
-    html, html_file,
+    html,
     http::{
         Method, StatusCode,
         endpoints::{
@@ -149,9 +171,11 @@ use std::{
 use tokio::fs::{File, canonicalize, metadata};
 
 use crate::headers::{
-    CACHE_CONTROL, ETAG, HeaderMap, HttpHeaders, LAST_MODIFIED, ResponseCaching,
-    helpers::validate_preconditions,
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderMap, HttpHeaders, LAST_MODIFIED, ResponseCaching,
+    helpers::{Precondition, evaluate_preconditions},
 };
+use crate::http::range::{self, Ranged, range_not_satisfiable};
+use hyper::header::IF_RANGE;
 
 mod etag;
 mod file_listing;
@@ -575,7 +599,7 @@ async fn respond(serving: &Serving, method: &Method, headers: &HeaderMap) -> Htt
             // A failure here is a file that is there and cannot be read, which is an error
             // to report rather than a reason to pretend nothing was found.
             let caching = caching_for(path, metadata, *policy).await?;
-            respond_with_file_or_304_impl(path, &caching, method, headers).await
+            respond_with_file_or_304_impl(path, metadata.len(), &caching, method, headers).await
         }
     }
 }
@@ -607,7 +631,7 @@ async fn respond_with_shell_impl(
     let metadata = metadata(path).await?;
     let caching = caching_for(path, &metadata, policy).await?;
 
-    respond_with_file_or_304_impl(path, &caching, method, headers).await
+    respond_with_file_or_304_impl(path, metadata.len(), &caching, method, headers).await
 }
 
 /// Builds what a file is served with: the `Cache-Control` its role earns it, and the `ETag`
@@ -624,8 +648,9 @@ async fn caching_for(
     Ok(caching)
 }
 
-/// Answers with a `304` when the request's validators still match the file, and with the
-/// file itself otherwise.
+/// Answers a request for a file of `len` bytes: with a `304` or a `412` when its
+/// preconditions decide it, then with the range it asks for, and with the whole file
+/// otherwise.
 ///
 /// The `304` carries the `Cache-Control` as well: RFC 9111 Section 4.3.4 has a cache update
 /// the stored response from the headers of the `304`, so leaving it out would let a cache
@@ -634,18 +659,19 @@ async fn caching_for(
 #[inline]
 async fn respond_with_file_or_304_impl(
     path: &Path,
+    len: u64,
     caching: &ResponseCaching,
     method: &Method,
     headers: &HeaderMap,
 ) -> HttpResult {
-    if validate_preconditions(method, caching, headers) {
-        status!(304; [
+    match evaluate_preconditions(method, caching, headers) {
+        Precondition::NotModified => status!(304; [
             (ETAG, caching.etag()),
             (LAST_MODIFIED, caching.last_modified()),
             (CACHE_CONTROL, caching.cache_control()),
-        ])
-    } else {
-        respond_with_file_impl(path, caching).await
+        ]),
+        Precondition::Failed => Err(StatusCode::PRECONDITION_FAILED.into()),
+        Precondition::Proceed => respond_with_file_impl(path, len, caching, method, headers).await,
     }
 }
 
@@ -665,16 +691,41 @@ async fn respond_with_folder_impl(path: &Path, content_root: &Path, is_root: boo
     html!(html)
 }
 
+/// Answers with a file of `len` bytes, or with the range of it the request asks for; see
+/// [`crate::http::range`] for which.
 #[inline]
-async fn respond_with_file_impl(path: &Path, caching: &ResponseCaching) -> HttpResult {
-    match File::open(path).await {
-        Err(err) => Err(err.into()),
-        Ok(file) => html_file!(path, file; [
+async fn respond_with_file_impl(
+    path: &Path,
+    len: u64,
+    caching: &ResponseCaching,
+    method: &Method,
+    headers: &HeaderMap,
+) -> HttpResult {
+    let mime = crate::fs::get_mime_or_octet_stream(path);
+    let head = crate::response!(
+        StatusCode::OK,
+        HttpBody::empty();
+        [
+            (CONTENT_TYPE, mime.as_ref()),
             (ETAG, caching.etag()),
             (LAST_MODIFIED, caching.last_modified()),
             (CACHE_CONTROL, caching.cache_control()),
-        ]),
+        ]
+    )?;
+
+    let ranged = range::select(
+        range::requested(method, headers),
+        headers.get(IF_RANGE),
+        head.headers(),
+        len,
+    );
+    // Refused before the file is opened, since nothing of it is sent
+    if ranged == Ranged::Unsatisfiable {
+        return Err(range_not_satisfiable(len));
     }
+
+    let file = File::open(path).await?;
+    range::respond(head, file, ranged, len)
 }
 
 #[inline]
@@ -1254,7 +1305,11 @@ mod tests {
         let path = PathBuf::from("tests/static/index.html");
         let caching = caching_of(&env, "tests/static/index.html").await;
 
-        let response = respond_with_file_impl(&path, &caching).await.unwrap();
+        let len = metadata(&path).await.unwrap().len();
+
+        let response = respond_with_file_impl(&path, len, &caching, &Method::GET, &no_headers())
+            .await
+            .unwrap();
 
         assert_eq!(response.headers().get("Content-Type").unwrap(), "text/html");
     }

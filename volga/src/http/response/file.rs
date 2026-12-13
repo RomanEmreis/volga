@@ -38,6 +38,45 @@
 /// # Ok(())   
 /// # }
 /// ```
+///
+/// # Ranges
+///
+/// Given a [`RangeRequest`] after the file, the macro answers with the part of the file the
+/// request asks for: `206` with a `Content-Range` for one range, `416` for a range past the
+/// end of the file, and the whole file, `200`, for anything else - no `Range`, a `HEAD`,
+/// several ranges. The response carries `Accept-Ranges: bytes` and the `Content-Length` of
+/// what it sends. Pass the file as it was opened: it is served from its start.
+///
+/// > **Note:** this form reads the file length with a blocking `fstat` call.
+///
+/// A client resuming a download sends `If-Range` with the validator it holds, and is sent
+/// the range only while the response carries the same one: an `ETag` compared strongly, or
+/// the exact `Last-Modified`. Without either the client is sent the whole file, so put one
+/// in the headers to let downloads resume.
+///
+/// [`RangeRequest`]: crate::RangeRequest
+///
+/// A strong `ETag` promises the bytes do not change under it, which fits a file published
+/// under a version:
+///
+///```no_run
+/// use volga::{App, RangeRequest, file, headers::ETAG};
+/// use tokio::fs::File;
+///
+/// # #[tokio::main]
+/// # async fn main() -> std::io::Result<()> {
+/// let mut app = App::new();
+///
+/// app.map_get("/download", |range: RangeRequest| async move {
+///     let file = File::open("app-1.4.2.zip").await?;
+///
+///     file!("app-1.4.2.zip", file, range; [
+///         (ETAG, "\"app-1.4.2\"")
+///     ])
+/// });
+/// # app.run().await
+/// # }
+/// ```
 #[macro_export]
 macro_rules! file {
     ($file_name:expr, $body:expr) => {
@@ -57,6 +96,30 @@ macro_rules! file {
                 ),
                 $( $header ),*
             ]
+        )
+    }};
+
+    ($file_name:expr, $body:expr, $range:expr) => {
+        $crate::file!($file_name, $body, $range; [])
+    };
+
+    ($file_name:expr, $body:expr, $range:expr; [ $( $header:expr),* $(,)? ]) => {{
+        let file_name = $file_name;
+        let mime = $crate::fs::get_mime_or_octet_stream(&file_name);
+        $crate::http::range::__file(
+            $crate::response!(
+                $crate::http::StatusCode::OK,
+                $crate::HttpBody::empty();
+                [
+                    ($crate::headers::CONTENT_TYPE, mime.as_ref()),
+                    $crate::headers::ContentDisposition::attachment(
+                        ::core::convert::AsRef::<str>::as_ref(&file_name)
+                    ),
+                    $( $header ),*
+                ]
+            ),
+            $body,
+            $range,
         )
     }};
 }
