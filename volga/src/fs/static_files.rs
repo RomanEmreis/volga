@@ -653,11 +653,6 @@ async fn caching_for(
 /// Answers a request for a file `probed` describes: with a `304` or a `412` when its
 /// preconditions decide it, then with the range it asks for, and with the whole file
 /// otherwise.
-///
-/// The `304` carries the `Cache-Control` as well: RFC 9111 Section 4.3.4 has a cache update
-/// the stored response from the headers of the `304`, so leaving it out would let a cache
-/// keep serving a file under the policy it was first stored with - which is exactly what a
-/// change to the [`HostEnv`] policy is meant to replace.
 #[inline]
 async fn respond_with_file_or_304_impl(
     path: &Path,
@@ -668,15 +663,28 @@ async fn respond_with_file_or_304_impl(
     headers: &HeaderMap,
 ) -> HttpResult {
     match evaluate_preconditions(method, caching, headers) {
+        Precondition::Proceed => {
+            respond_with_file_impl(path, probed, policy, caching, method, headers).await
+        }
+        decided => answer_precondition(decided, caching),
+    }
+}
+
+/// Answers a request its preconditions decided: `304` or `412`.
+///
+/// The `304` carries the `Cache-Control` as well: RFC 9111 Section 4.3.4 has a cache update
+/// the stored response from the headers of the `304`, so leaving it out would let a cache
+/// keep serving a file under the policy it was first stored with - which is exactly what a
+/// change to the [`HostEnv`] policy is meant to replace.
+#[inline]
+fn answer_precondition(decided: Precondition, caching: &ResponseCaching) -> HttpResult {
+    match decided {
         Precondition::NotModified => status!(304; [
             (ETAG, caching.etag()),
             (LAST_MODIFIED, caching.last_modified()),
             (CACHE_CONTROL, caching.cache_control()),
         ]),
-        Precondition::Failed => Err(StatusCode::PRECONDITION_FAILED.into()),
-        Precondition::Proceed => {
-            respond_with_file_impl(path, probed, policy, caching, method, headers).await
-        }
+        _ => Err(StatusCode::PRECONDITION_FAILED.into()),
     }
 }
 
@@ -700,9 +708,8 @@ async fn respond_with_folder_impl(path: &Path, content_root: &Path, is_root: boo
 /// [`crate::http::range`] for which.
 ///
 /// The length is read from the file that is opened rather than from `probed`, since the
-/// file can be replaced in between, while the group's middleware runs. A replaced file is
-/// served with validators derived from the opened file, not with the `caching` the probe's
-/// file was evaluated by.
+/// file can be replaced in between, while the group's middleware runs. The preconditions of
+/// a replaced file are evaluated again, against validators derived from the opened file.
 #[inline]
 async fn respond_with_file_impl(
     path: &Path,
@@ -726,7 +733,13 @@ async fn respond_with_file_impl(
             policy.cache_control(),
         ))
     };
-    let caching = refreshed.as_ref().unwrap_or(caching);
+    let caching = match &refreshed {
+        None => caching,
+        Some(refreshed) => match evaluate_preconditions(method, refreshed, headers) {
+            Precondition::Proceed => refreshed,
+            decided => return answer_precondition(decided, refreshed),
+        },
+    };
 
     let mime = crate::fs::get_mime_or_octet_stream(path);
     let head = crate::response!(
@@ -1359,7 +1372,7 @@ mod tests {
 
     /// Answers a request for the file at `name` under `root` that the probe found as `short`
     /// and that is replaced by `longer contents` before it is opened.
-    async fn serve_replaced(root: &Path, name: &str, headers: HeaderMap) -> crate::HttpResponse {
+    async fn serve_replaced(root: &Path, name: &str, headers: HeaderMap) -> HttpResult {
         let path = root.join(name);
         let env = HostEnv::new(root);
 
@@ -1380,7 +1393,6 @@ mod tests {
             &headers,
         )
         .await
-        .unwrap()
     }
 
     async fn body_of(response: crate::HttpResponse) -> bytes::Bytes {
@@ -1402,7 +1414,9 @@ mod tests {
     async fn it_serves_a_replaced_file_with_its_own_validators() {
         for name in ["index.html", "data.txt"] {
             let root = tempfile::tempdir().unwrap();
-            let response = serve_replaced(root.path(), name, no_headers()).await;
+            let response = serve_replaced(root.path(), name, no_headers())
+                .await
+                .unwrap();
 
             let path = root.path().join(name);
             let env = HostEnv::new(root.path());
@@ -1438,7 +1452,9 @@ mod tests {
             .unwrap(),
         );
 
-        let response = serve_replaced(root.path(), "data.txt", headers).await;
+        let response = serve_replaced(root.path(), "data.txt", headers)
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), 200);
         assert_eq!(body_of(response).await, "longer contents");
@@ -1447,11 +1463,50 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(RANGE, HeaderValue::from_static("bytes=0-1"));
 
-        let response = serve_replaced(root.path(), "data.txt", headers).await;
+        let response = serve_replaced(root.path(), "data.txt", headers)
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), 206);
         assert_eq!(response.headers()["content-range"], "bytes 0-1/15");
         assert_eq!(body_of(response).await, "lo");
+    }
+
+    /// The preconditions a request passed against the file the probe found are evaluated
+    /// again against the file that replaced it, which is the one the answer describes.
+    #[tokio::test]
+    async fn it_evaluates_the_preconditions_of_a_replaced_file_again() {
+        use crate::headers::ETag;
+        use hyper::header::IF_UNMODIFIED_SINCE;
+
+        // Unchanged since the date the probe's file carries, changed since the replacement
+        let root = tempfile::tempdir().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            IF_UNMODIFIED_SINCE,
+            HeaderValue::from_str(&httpdate::fmt_http_date(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            ))
+            .unwrap(),
+        );
+
+        let err = serve_replaced(root.path(), "data.txt", headers)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::PRECONDITION_FAILED);
+
+        // A client that already holds the replacement: its tag is not the probe's file's,
+        // and it is the opened file's
+        let root = tempfile::tempdir().unwrap();
+        let held = root.path().join("held.txt");
+        deploy(&held, "longer contents", 1_700_000_060);
+        let tag = ETag::try_from(&std::fs::metadata(&held).unwrap()).unwrap();
+
+        let response = serve_replaced(root.path(), "data.txt", if_none_match(tag.as_ref()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 304);
+        assert_eq!(response.headers()["etag"], tag.as_ref());
     }
 
     #[tokio::test]
