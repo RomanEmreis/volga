@@ -86,6 +86,7 @@ pub use crate::http::{
         query::Query,
     },
     marker,
+    range::RangeRequest,
 };
 
 #[cfg(feature = "config")]

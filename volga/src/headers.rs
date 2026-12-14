@@ -43,6 +43,7 @@ pub mod encoding;
 pub mod etag;
 pub mod extract;
 pub mod header;
+#[cfg(any(feature = "openapi", feature = "static-files"))]
 pub(crate) mod helpers;
 mod known_headers;
 pub mod macros;

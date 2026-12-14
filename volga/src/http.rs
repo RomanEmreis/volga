@@ -42,6 +42,7 @@ pub mod cookie;
 #[cfg(feature = "middleware")]
 pub mod cors;
 pub mod endpoints;
+pub mod range;
 pub mod request;
 pub(crate) mod request_scope;
 pub mod response;

@@ -268,31 +268,19 @@ impl<'a> ETagRef<'a> {
     }
 
     #[inline]
-    #[allow(unused)]
-    pub(crate) fn is_weak(&self) -> bool {
-        self.weak
-    }
-
-    #[inline]
     pub(crate) fn tag(&self) -> &'a str {
         &self.raw[self.start..self.end]
     }
 
     #[inline]
+    #[cfg(any(feature = "openapi", feature = "static-files"))]
     pub(crate) fn weak_eq_tag(&self, other_tag: &str) -> bool {
         self.tag() == other_tag
     }
 
     #[inline]
-    #[allow(unused)]
-    pub(crate) fn weak_eq(&self, other: &ETagRef<'_>) -> bool {
-        self.tag() == other.tag()
-    }
-
-    #[inline]
-    #[allow(unused)]
     pub(crate) fn strong_eq(&self, other: &ETagRef<'_>) -> bool {
-        !self.weak && !other.weak && self.raw == other.raw
+        !self.weak && !other.weak && self.tag() == other.tag()
     }
 }
 
@@ -531,21 +519,21 @@ mod tests {
     #[test]
     fn etag_ref_parses_strong() {
         let r = assert_ok(parse_etag_ref("\"abc\""));
-        assert!(!r.is_weak());
+        assert!(!r.weak);
         assert_eq!(r.tag(), "abc");
     }
 
     #[test]
     fn etag_ref_parses_weak() {
         let r = assert_ok(parse_etag_ref("W/\"abc\""));
-        assert!(r.is_weak());
+        assert!(r.weak);
         assert_eq!(r.tag(), "abc");
     }
 
     #[test]
     fn etag_ref_trims_whitespace() {
         let r = assert_ok(parse_etag_ref("  W/\"abc\"  "));
-        assert!(r.is_weak());
+        assert!(r.weak);
         assert_eq!(r.tag(), "abc");
     }
 
@@ -607,10 +595,10 @@ mod tests {
         let w2 = assert_ok(parse_etag_ref("W/\"v1\""));
 
         // tag equality ignores weakness
-        assert!(s1.weak_eq(&w1));
-        assert!(w1.weak_eq(&s2));
-        assert!(w1.weak_eq(&w2));
-        assert!(!w1.weak_eq(&s3));
+        assert_eq!(s1.tag(), w1.tag());
+        assert_eq!(w1.tag(), s2.tag());
+        assert_eq!(w1.tag(), w2.tag());
+        assert_ne!(w1.tag(), s3.tag());
     }
 
     #[test]
