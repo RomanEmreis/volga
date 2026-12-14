@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-# Unreleased
+# 0.17.0
 
 ## Added
 * `Http2Limits::with_max_local_streams` runs up to that many streams of an HTTP/2 connection in the connection's own task, instead of a task each. hyper hands every HTTP/2 stream to the executor, and on the multi-threaded runtime other workers steal those tasks: a response then wakes the connection's task from another thread, and both sides contend on the lock of the h2 connection. A stream kept in the connection's task is polled together with the connection, and the frames of several streams go out in one write. The runtime still balances the connections over its workers, and the streams over the limit are spawned as before, so that a connection carrying many streams at once is not confined to one core. In a benchmark (6 server CPUs, h2load, 5 rounds) `Limit::Limited(16)` took 54-66% less server CPU per HTTP/2 request, in plain text and over TLS, and served 13% more requests with a handler that computes for about 30 us where the server's CPUs were the limit. With `Limit::Unlimited`, 2 connections of 100 streams each ran on 2 cores and were served 60% fewer requests, where `Limit::Limited(16)` served 4-5% more. It is experimental and off by default. HTTP/1 connections are not affected: a server that speaks both protocols tells a connection apart by its first bytes. A handler that blocks holds up the connection whose task it runs in, with its other streams; the documentation of `with_max_local_streams` says when to turn it on and how.
