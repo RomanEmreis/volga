@@ -241,8 +241,10 @@ mod tests {
     }
 
     fn request_with_name(content_disposition: &str) -> hyper::http::request::Parts {
+        // From bytes: a string conversion refuses the UTF-8 some cases send
+        let value = hyper::header::HeaderValue::from_bytes(content_disposition.as_bytes()).unwrap();
         let (parts, _) = Request::get("/")
-            .header(CONTENT_DISPOSITION, content_disposition)
+            .header(CONTENT_DISPOSITION, value)
             .body(())
             .unwrap()
             .into_parts();
