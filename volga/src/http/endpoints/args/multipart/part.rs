@@ -421,6 +421,16 @@ mod tests {
     }
 
     #[test]
+    fn file_keeps_a_utf8_filename() {
+        let p = Part::file("doc", "résumé.pdf", Bytes::from_static(b"%PDF-1.4\n"));
+        let cd = p.content_disposition.expect("cd set");
+        assert_eq!(
+            cd.as_bytes(),
+            "form-data; name=\"doc\"; filename=\"résumé.pdf\"".as_bytes()
+        );
+    }
+
+    #[test]
     fn file_falls_back_to_octet_stream_for_unknown_extension() {
         let p = Part::file("doc", "weird.zzz", Bytes::from_static(b"x"));
         let ct = p.content_type.expect("ct set");

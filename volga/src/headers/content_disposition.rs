@@ -149,7 +149,9 @@ fn is_attr_char(byte: u8) -> bool {
 /// Hands the value over to a header value, which takes the buffer without a copy.
 #[inline]
 fn into_header(value: String) -> Result<Header<ContentDisposition>, Error> {
-    HeaderValue::try_from(value)
+    // From bytes rather than from a string: since http 1.6 a string conversion refuses
+    // non-ASCII, which `form_data` keeps as UTF-8
+    HeaderValue::from_maybe_shared(bytes::Bytes::from(value))
         .map(Header::new)
         .map_err(HeaderError::from_invalid_header_value)
 }

@@ -20,7 +20,7 @@ bytes = { workspace = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 http-body-util = { workspace = true }
 itoa = "1.0.19"
-memchr = "2.8.3"
+memchr = "2.8.4"
 mime = { workspace = true }
 mime_guess = "2.0.5"
 pin-project-lite = "0.2.18"
@@ -72,7 +72,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 tempfile = { workspace = true }
-trybuild = "1.0.125"
+trybuild = "1.0.127"
 
 [features]
 # Default HTTP/1 only server
