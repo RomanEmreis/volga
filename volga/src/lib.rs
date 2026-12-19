@@ -1,33 +1,70 @@
 //! # Volga
 //!
-//! > Fast, simple, and high-performance web framework for Rust, built on top of [Tokio](https://tokio.rs/) and [hyper](https://hyper.rs/).
+//! A fast, explicit web framework for Rust, built on [Tokio](https://tokio.rs/) and
+//! [hyper](https://hyper.rs/).
 //!
-//! ## Features
-//! * Supports HTTP/1 and HTTP/2
-//! * Robust routing
-//! * Custom middlewares
-//! * Dependency Injection
-//! * WebSockets and WebSocket-over-HTTP/2
-//! * Full [Tokio](https://tokio.rs/) compatibility
-//! * Runs on stable Rust 1.90+
+//! - HTTP/1 and HTTP/2, WebSockets (over HTTP/2 too), streaming responses and Server-Sent Events
+//! - Explicit routing: route groups, typed path parameters, catch-all segments
+//! - Async and synchronous handlers, composable middleware
+//! - Typed request extraction with validation, dependency injection without derive macros
+//! - Full Tokio compatibility, stable Rust 1.90+
+//!
+//! The [tutorial](https://romanemreis.github.io/volga-docs/) covers each topic, and the
+//! [examples](https://github.com/RomanEmreis/volga/tree/main/examples) show them in runnable apps.
 //!
 //! ## Example
 //! ```no_run
-//! use volga::*;
+//! use volga::{App, ok};
 //!
 //! #[tokio::main]
 //! async fn main() -> std::io::Result<()> {
-//!     // Start the server
 //!     let mut app = App::new();
 //!
-//!     // Example of a request handler
-//!     app.map_get("/hello/{name}", async |name: String| {
-//!          ok!("Hello {name}!")
-//!     });
+//!     app.map_get("/hello/{name}", |name: String| ok!("Hello {name}!"));
 //!
 //!     app.run().await
 //! }
 //! ```
+//!
+//! `name` is read from the path by its type, and a handler with nothing to await returns its
+//! response directly. An `async` handler is mapped the same way.
+//!
+//! ## Feature flags
+//!
+//! Only `http1` is on by default; everything else is opt-in. At least one of `http1` and `http2`
+//! has to be on.
+//!
+//! | Feature | Enables |
+//! |---|---|
+//! | `http1` | HTTP/1.1 (default) |
+//! | `http2` | HTTP/2 |
+//! | `full` | Every feature below except `dev-cert`, `jwt-derive`, `macros` and `test` |
+//! | `middleware` | The middleware pipeline: `wrap`, `with`, `attach`, `filter`, `map_ok`, `tap_req` |
+//! | `di` | Dependency injection: the `Dc<T>` extractor, `add_singleton`, factories, slots |
+//! | `config` | Configuration files in TOML or JSON: `Config<T>`, `with_config` |
+//! | `openapi` | OpenAPI 3 documents, served with Swagger UI or Scalar |
+//! | `tls` | TLS through `tokio-rustls`, with HSTS and HTTPS redirection |
+//! | `dev-cert` | Self-signed development certificates |
+//! | `ws` | WebSockets: `map_ws`, `map_conn`, `map_msg` |
+//! | `basic-auth` | HTTP Basic authentication |
+//! | `jwt-auth` | JWT bearer authentication; turns on `oauth` |
+//! | `auth` | `basic-auth` and `jwt-auth` |
+//! | `jwt-derive` | `#[derive(Claims)]`; `jwt-auth-full` and `auth-full` add it to `jwt-auth` and `auth` |
+//! | `oauth` | The OAuth 2.1/OIDC foundation: metadata documents and the handlers that serve them (RFC 8414, RFC 9728), error models, the `WWW-Authenticate` builder and parser |
+//! | `oauth-client` | The OAuth 2.1/OIDC client; turns on `jwt-auth` |
+//! | `cookie` | Cookies |
+//! | `signed-cookie`, `private-cookie` | Signed and private (encrypted) cookies; `cookie-secure` turns on both, `cookie-full` all three |
+//! | `compression-brotli`, `compression-gzip`, `compression-zstd` | Response compression; `compression-full` turns on all three |
+//! | `decompression-brotli`, `decompression-gzip`, `decompression-zstd` | Request decompression; `decompression-full` turns on all three |
+//! | `rate-limiting` | Rate limiting |
+//! | `static-files` | Static file serving |
+//! | `validation-derive` | `#[derive(Validate)]` |
+//! | `multipart` | The `Multipart` extractor and multipart responses |
+//! | `problem-details` | RFC 9457 problem details: `Problem`, `ProblemDetails` |
+//! | `tracing` | Integration with the `tracing` crate |
+//! | `uuid` | `uuid::Uuid` as a path parameter |
+//! | `macros` | The `#[http_header]` attribute |
+//! | `test` | Test utilities: `TestServer`, `TempFile` |
 
 #[cfg(not(any(feature = "http1", feature = "http2")))]
 compile_error!(

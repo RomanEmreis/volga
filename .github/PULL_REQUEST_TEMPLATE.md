@@ -1,6 +1,7 @@
 <!--
 Title: the release it ships in (`0.2.0:`) or the kind of change (`fix:`, `doc:`), and the main
-change in one clause. Keep the description proportional to the diff; CONTRIBUTING.md has more.
+change in one clause. Keep the description proportional to the diff;
+docs/contributing/pull-requests.md has more.
 -->
 
 ## Summary

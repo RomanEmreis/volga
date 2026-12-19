@@ -7,77 +7,41 @@ and code improvements.
 This project is currently maintained by a small team (often just one person),
 so please keep that in mind when interacting or proposing changes.
 
-## Reporting issues
+## [Code of Conduct](CODE_OF_CONDUCT.md)
 
-Before opening an issue:
-- Please check if a similar issue already exists.
-- Include clear steps to reproduce (if applicable).
-- For feature requests, describe the problem you're trying to solve.
+Everyone taking part in the project follows the Code of Conduct: be kind, constructive and
+respectful.
 
-If you're unsure, feel free to open a discussion first.
+## Issues
 
-## Pull Requests
+- Check whether a similar issue already exists.
+- A bug report includes clear steps to reproduce, where they apply.
+- A feature request describes the problem it solves.
+- Questions and early ideas go to [Discussions](https://github.com/RomanEmreis/volga/discussions).
+- A security issue is reported privately, as [SECURITY.md](SECURITY.md) describes, never in a
+  public issue.
 
-A few simple guidelines:
+## [Pull Requests](docs/contributing/pull-requests.md)
 
-- All changes should go through a pull request.
-- Keep PRs focused and reasonably small.
-- Follow existing code style and conventions.
-- Add tests where it makes sense.
-- Clearly describe *why* the change is needed, not just *what* changed.
+All changes go through a pull request. Keep it focused and reasonably small, add tests where it
+makes sense, and say *why* the change is needed, not just *what* changed. A breaking change, or a
+feature, starts as an issue or a discussion. Draft pull requests are totally fine if you want
+early feedback.
 
-Draft PRs are totally fine if you want early feedback.
+[Pull requests](docs/contributing/pull-requests.md) covers branches, the title and the
+description, the changelog and releases.
 
-### The description
+## Working on volga
 
-Fill in the [template](.github/PULL_REQUEST_TEMPLATE.md); its comments say what goes where.
-Dry and to the point:
-
-- The title names the release it ships in (`0.2.0:`) or the kind of change (`fix:`, `doc:`),
-  and the main change in one clause. Decision IDs in parentheses are fine; the rest goes in
-  the body.
-- The summary starts with `Closes #N` when there is an issue, then says what changed and why
-  in a few sentences, one per change, citing decisions rather than retelling them.
-- Every checkbox stays, ticked or not. A note under a box only where it needs one: what
-  breaks, what was not run.
-- Notes for reviewers are short bullets: non-obvious choices, intentional omissions, what
-  needs a closer look.
-- The description is proportional to the diff: a small change gets a short one.
-
-## Documentation
-
-Doc comments are written for the person using the API: clean and clear, not merely short.
-
-- The first line is one sentence saying what the item does, in the third person: "Registers
-  ...", "Sets ...", "Returns ...".
-- Then the behavior as the user sees it: defaults, what happens on failure (the status a
-  request is answered with, the error returned), and how the item interacts with its
-  neighbors.
-- Every public item explains itself. The `App`, `Route` and `RouteGroup` forms of one method
-  each say what they do in their own scope and carry their own example; a link to a sibling
-  can add detail, never replace the text.
-- Configuration methods and extractors get an example. Examples compile (`no_run` where they
-  would start a server), carry no unused names, and assert the result where that is cheap.
-  An existing example is not removed.
-- Enumerable things are lists: the variants of an enum, the values a `Limit` takes, the
-  parameters of a constructor.
-- `# Panics`, `# Errors` and `# Security` state the condition in the user's terms: what was
-  passed, what the user sees.
-- A "why" stays when it changes how the API is used, such as why a cache is bypassed. Why the
-  implementation is the way it is - rejected alternatives, benchmark setups, the internals of a
-  dependency - goes to a code comment or `docs/api-design.md`.
-- Characters come from a US keyboard: `-` instead of an em dash, `->` instead of an arrow.
-
-## Breaking changes
-
-Breaking changes are welcome, but:
-- Please open an issue or discussion first.
-- Clearly explain the motivation and impact.
-- Migration guidance is highly appreciated.
-
-## Communication
-
-Be kind, constructive, and respectful.
-By participating in this project, you agree to follow the Code of Conduct.
+- [Development](docs/contributing/development.md): build, lint and test commands, what CI runs,
+  fuzzing.
+- [Testing](docs/contributing/testing.md): where tests go, `TestServer`, compile-fail tests,
+  coverage.
+- [Code style](docs/contributing/code-style.md): lints, Rust and async rules, dependencies,
+  characters.
+- [Documentation](docs/contributing/documentation.md): where each kind of documentation lives,
+  and how doc comments are written.
+- [Architecture](docs/architecture.md) and [Design](docs/design/README.md): where the code lives,
+  and why the API and the internals are the way they are.
 
 Thank you for helping make this project better! 🚀
