@@ -2,9 +2,9 @@
 
 use super::{
     RateLimiter, SystemTimeSource, TimeSource,
+    storage::{self, Storage},
     store::{FixedWindowParams, FixedWindowStore},
 };
-use dashmap::DashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -27,20 +27,28 @@ struct Entry {
     window_start: AtomicU64,
 }
 
+impl storage::Entry for Entry {
+    #[inline]
+    fn last_active(&self) -> u64 {
+        self.window_start.load(Relaxed)
+    }
+}
+
 /// In-memory [`FixedWindowStore`] backed by a concurrent hash map.
 ///
 /// This is the default store used by [`FixedWindowRateLimiter`].
-/// It holds per-key counters in a `DashMap` and performs lazy eviction.
+/// It holds per-key counters in a `DashMap` and evicts idle keys
+/// during `check` calls.
 #[derive(Debug, Clone)]
 pub struct InMemoryFixedWindowStore {
-    storage: Arc<DashMap<u64, Entry>>,
+    storage: Arc<Storage<Entry>>,
 }
 
 impl InMemoryFixedWindowStore {
     /// Creates a new empty in-memory fixed-window store.
     pub fn new() -> Self {
         Self {
-            storage: Arc::new(DashMap::new()),
+            storage: Arc::new(Storage::new(1)),
         }
     }
 }
@@ -63,16 +71,7 @@ impl FixedWindowStore for InMemoryFixedWindowStore {
             grace_secs,
         } = params;
 
-        // Lazy eviction
-        if let Some(entry) = self.storage.get(&key) {
-            let prev_window = entry.window_start.load(Relaxed);
-            if now.saturating_sub(prev_window) > grace_secs {
-                drop(entry);
-                self.storage.remove(&key);
-            }
-        }
-
-        let entry = self.storage.entry(key).or_insert_with(|| Entry {
+        let entry = self.storage.entry(key, now, grace_secs, || Entry {
             window_start: AtomicU64::new(window),
             count: AtomicU32::new(0),
         });
@@ -101,7 +100,7 @@ impl FixedWindowStore for InMemoryFixedWindowStore {
 /// - **Fast and simple**: O(1) operations with minimal bookkeeping.
 /// - **Approximate**: allows bursts at window boundaries.
 /// - **Lock-free hot path**: uses atomic counters and concurrent storage.
-/// - **Lazy eviction**: stale entries are removed opportunistically.
+/// - **Eviction without a background task**: stale entries are removed by later checks.
 ///
 /// ## Algorithm
 ///
@@ -116,9 +115,10 @@ impl FixedWindowStore for InMemoryFixedWindowStore {
 ///
 /// ## Eviction
 ///
-/// Entries are evicted lazily during `check` calls if they have not been
-/// accessed for longer than `eviction_grace_secs`. No background cleanup task
-/// is used.
+/// Entries whose window started more than `eviction_grace_secs` ago are evicted
+/// during `check` calls: the entry of the checked key right away, and those of all
+/// keys at most once per grace period, so a key that never comes back is released
+/// too. No background cleanup task is used.
 ///
 /// ## When to use
 ///
@@ -404,5 +404,18 @@ mod tests {
 
         // <= limit, possible small race allowance is OK
         assert!(total <= 1000 + 8);
+    }
+
+    #[test]
+    fn fixed_window_releases_keys_that_never_come_back() {
+        let time = MockTimeSource::new(1000);
+        let limiter =
+            FixedWindowRateLimiter::with_time_source(1, Duration::from_secs(10), time.clone());
+        (0..1000).for_each(|key| assert!(limiter.check(key)));
+
+        time.advance(1000);
+        assert!(limiter.check(u64::MAX));
+
+        assert_eq!(limiter.store.storage.len(), 1);
     }
 }

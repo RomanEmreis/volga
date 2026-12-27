@@ -2,9 +2,9 @@
 
 use super::{
     RateLimiter, SystemTimeSource, TimeSource,
+    storage::{self, Storage},
     store::{SlidingWindowParams, SlidingWindowStore},
 };
-use dashmap::DashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering::*},
@@ -33,19 +33,26 @@ struct Entry {
     window_start: AtomicU64,
 }
 
+impl storage::Entry for Entry {
+    #[inline]
+    fn last_active(&self) -> u64 {
+        self.window_start.load(Acquire)
+    }
+}
+
 /// In-memory [`SlidingWindowStore`] backed by a concurrent hash map.
 ///
 /// This is the default store used by [`SlidingWindowRateLimiter`].
 #[derive(Debug, Clone)]
 pub struct InMemorySlidingWindowStore {
-    storage: Arc<DashMap<u64, Entry>>,
+    storage: Arc<Storage<Entry>>,
 }
 
 impl InMemorySlidingWindowStore {
     /// Creates a new empty in-memory sliding-window store.
     pub fn new() -> Self {
         Self {
-            storage: Arc::new(DashMap::new()),
+            storage: Arc::new(Storage::new(1)),
         }
     }
 }
@@ -69,16 +76,7 @@ impl SlidingWindowStore for InMemorySlidingWindowStore {
             grace_secs,
         } = params;
 
-        // Lazy eviction
-        if let Some(entry) = self.storage.get(&key) {
-            let window_start = entry.window_start.load(Acquire);
-            if now.saturating_sub(window_start) > grace_secs {
-                drop(entry);
-                self.storage.remove(&key);
-            }
-        }
-
-        let entry = self.storage.entry(key).or_insert_with(|| {
+        let entry = self.storage.entry(key, now, grace_secs, || {
             let window_start = now / window_size_secs * window_size_secs;
             Entry {
                 previous_count: AtomicU32::new(0),
@@ -155,8 +153,8 @@ impl SlidingWindowStore for InMemorySlidingWindowStore {
 ///
 /// ## Eviction
 ///
-/// Like the fixed window limiter, entries are evicted lazily during `check`
-/// calls when they exceed `eviction_grace_secs`.
+/// Like the fixed window limiter, entries are evicted during `check` calls when
+/// they exceed `eviction_grace_secs`, those of keys that never come back included.
 ///
 /// ## When to use
 ///
@@ -509,5 +507,18 @@ mod tests {
 
         // <= limit, possible small race allowance is OK
         assert!(total <= 1000 + 8);
+    }
+
+    #[test]
+    fn sliding_window_releases_keys_that_never_come_back() {
+        let time = MockTimeSource::new(1000);
+        let limiter =
+            SlidingWindowRateLimiter::with_time_source(1, Duration::from_secs(10), time.clone());
+        (0..1000).for_each(|key| assert!(limiter.check(key)));
+
+        time.advance(1000);
+        assert!(limiter.check(u64::MAX));
+
+        assert_eq!(limiter.store.storage.len(), 1);
     }
 }

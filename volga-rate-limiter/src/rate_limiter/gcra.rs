@@ -2,9 +2,9 @@
 
 use super::{
     MICROS_PER_SEC, RateLimiter, SystemTimeSource, TimeSource,
+    storage::{self, Storage},
     store::{GcraParams, GcraStore},
 };
-use dashmap::DashMap;
 use std::{
     sync::{
         Arc,
@@ -28,20 +28,28 @@ struct Entry {
     last_seen_us: AtomicU64,
 }
 
+impl storage::Entry for Entry {
+    #[inline]
+    fn last_active(&self) -> u64 {
+        self.last_seen_us.load(Acquire)
+    }
+}
+
 /// In-memory [`GcraStore`] backed by a concurrent hash map.
 ///
 /// This is the default store used by [`GcraRateLimiter`].
-/// It holds per-key TAT state in a `DashMap` and performs lazy eviction.
+/// It holds per-key TAT state in a `DashMap` and evicts idle keys
+/// during `check` calls.
 #[derive(Debug, Clone)]
 pub struct InMemoryGcraStore {
-    storage: Arc<DashMap<u64, Entry>>,
+    storage: Arc<Storage<Entry>>,
 }
 
 impl InMemoryGcraStore {
     /// Creates a new empty in-memory GCRA store.
     pub fn new() -> Self {
         Self {
-            storage: Arc::new(DashMap::new()),
+            storage: Arc::new(Storage::new(MICROS_PER_SEC)),
         }
     }
 }
@@ -63,19 +71,12 @@ impl GcraStore for InMemoryGcraStore {
             eviction_grace_us,
         } = params;
 
-        // Lazy eviction based on last_seen, not TAT.
-        if let Some(entry) = self.storage.get(&key) {
-            let last_seen = entry.last_seen_us.load(Acquire);
-            if now_us.saturating_sub(last_seen) > eviction_grace_us {
-                drop(entry);
-                self.storage.remove(&key);
-            }
-        }
-
-        let entry = self.storage.entry(key).or_insert_with(|| Entry {
-            tat_us: AtomicU64::new(now_us),
-            last_seen_us: AtomicU64::new(now_us),
-        });
+        let entry = self
+            .storage
+            .entry(key, now_us, eviction_grace_us, || Entry {
+                tat_us: AtomicU64::new(now_us),
+                last_seen_us: AtomicU64::new(now_us),
+            });
 
         // Touch last_seen (best-effort; eviction is approximate anyway).
         entry.last_seen_us.store(now_us, Release);
@@ -113,7 +114,7 @@ impl GcraStore for InMemoryGcraStore {
 /// - **Smooth traffic** with strong average rate guarantees.
 /// - **Burst tolerance** controlled via a configurable burst size.
 /// - **Lock-free hot path** using atomic updates.
-/// - **Lazy eviction** of inactive keys.
+/// - **Eviction** of inactive keys without a background task.
 ///
 /// ## Algorithm
 ///
@@ -138,8 +139,9 @@ impl GcraStore for InMemoryGcraStore {
 ///
 /// ## Eviction
 ///
-/// Entries are removed lazily when they have not been touched for longer
-/// than `eviction_grace_us`. No background jobs are required.
+/// Entries not touched for longer than `eviction_grace_us` are removed during
+/// `check` calls, those of keys that never come back included: all of them are
+/// looked at once per grace period at most. No background jobs are required.
 ///
 /// ## When to use
 ///
@@ -420,5 +422,17 @@ mod tests {
     #[should_panic(expected = "burst must be >= 1")]
     fn gcra_with_store_panics_on_zero_burst() {
         let _ = GcraRateLimiter::with_store(1.0, 0, InMemoryGcraStore::new());
+    }
+
+    #[test]
+    fn gcra_releases_keys_that_never_come_back() {
+        let time = MockTimeSource::new(1000);
+        let limiter = GcraRateLimiter::with_time_source(1.0, 1, time.clone());
+        (0..1000).for_each(|key| assert!(limiter.check(key)));
+
+        time.advance(1000);
+        assert!(limiter.check(u64::MAX));
+
+        assert_eq!(limiter.store.storage.len(), 1);
     }
 }

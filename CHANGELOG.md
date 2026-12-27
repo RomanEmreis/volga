@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# Unreleased
+
+## Fixed
+* The in-memory stores of the rate limiters release the keys that never come back. An entry was evicted only when its own key was checked again, so a limiter keyed by IP address, header or query parameter grew for as long as new values arrived. Now a check also drops every entry past the eviction period, at most once per period.
+
 # 0.17.0
 
 ## Added
