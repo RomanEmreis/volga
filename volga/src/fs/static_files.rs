@@ -170,13 +170,17 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::fs::{File, metadata};
+use tokio::{
+    fs::{File, metadata},
+    task::spawn_blocking,
+};
 
 use crate::headers::{
     CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderMap, HttpHeaders, LAST_MODIFIED, ResponseCaching,
     helpers::{Precondition, evaluate_preconditions},
 };
 use crate::http::range;
+use crate::utils::join_blocking;
 use hyper::header::IF_RANGE;
 
 mod etag;
@@ -551,13 +555,14 @@ async fn probe_asset(env: &HostEnv, relative: PathBuf) -> Option<Serving> {
 
     // One trip to the blocking pool for the three calls
     let content_root = env.content_root().to_path_buf();
-    let (metadata, sanitized) = blocking(move || {
+    let (metadata, sanitized) = join_blocking(spawn_blocking(move || {
         // Asked first, and answered from a single `stat`: a request nothing is there for is
         // declined here, before the two `canonicalize` calls.
         let metadata = std::fs::metadata(&path)?;
-        Ok((metadata, sanitize_path(&path, &content_root)))
-    })
+        Ok::<_, std::io::Error>((metadata, sanitize_path(&path, &content_root)))
+    }))
     .await
+    .ok()?
     .ok()?;
 
     // Defence in depth. A request target is built from ordinary path components alone, so
@@ -727,12 +732,12 @@ async fn respond_with_file_impl(
     headers: &HeaderMap,
 ) -> HttpResult {
     let target = path.to_path_buf();
-    let (file, opened) = blocking(move || {
+    let (file, opened) = join_blocking(spawn_blocking(move || {
         let file = std::fs::File::open(target)?;
         let opened = file.metadata()?;
-        Ok((file, opened))
-    })
-    .await?;
+        Ok::<_, std::io::Error>((file, opened))
+    }))
+    .await??;
     let mut file = File::from_std(file);
     let len = opened.len();
 
@@ -776,22 +781,9 @@ async fn respond_with_file_impl(
     range::respond(head, file, ranged, len)
 }
 
-/// Runs several file system calls in one trip to the blocking pool, where `tokio::fs` makes
-/// one for each
-#[inline]
-async fn blocking<T, F>(calls: F) -> std::io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> std::io::Result<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(calls)
-        .await
-        .map_err(std::io::Error::other)?
-}
-
 /// Resolves `path` and `content_root`, and refuses a path outside the root
 ///
-/// Blocks, so it is called through [`blocking`].
+/// Blocks, so it is called on the blocking pool.
 #[inline]
 fn sanitize_path(path: &Path, content_root: &Path) -> Result<(PathBuf, PathBuf), Error> {
     let content_root = std::fs::canonicalize(content_root)?;

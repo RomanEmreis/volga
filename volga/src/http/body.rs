@@ -9,7 +9,7 @@ use futures_util::{TryStream, TryStreamExt};
 use hyper::body::Frame;
 use pin_project_lite::pin_project;
 use serde::Serialize;
-use tokio::{fs::File, io::AsyncRead};
+use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use http_body_util::{BodyDataStream, BodyExt, Empty, Full, StreamBody};
@@ -36,7 +36,7 @@ pub type HttpBodyStream = ByteStream<BodyDataStream<HttpBody>>;
 /// Each read of a file is a trip to the blocking pool, so a small chunk spends more on the
 /// trips than on the bytes. A large one costs memory: hyper queues up to 16 chunks of a
 /// response its client is slow to read.
-const FILE_CHUNK_SIZE: usize = 16 * 1024;
+pub(crate) const FILE_CHUNK_SIZE: usize = 16 * 1024;
 
 mod into_body;
 mod limited;
@@ -319,18 +319,6 @@ impl HttpBody {
         Self::stream(ReaderStream::with_capacity(content, FILE_CHUNK_SIZE))
     }
 
-    /// Reads `reader` to its end, as `HttpBody::file` does, but with a chunk no larger than
-    /// `len`, so that a small file is not given a whole one.
-    ///
-    /// `len` sizes the chunks and does not limit what is read: a part of a file is passed as
-    /// a `Take` of it.
-    #[inline]
-    pub(crate) fn file_reader<R: AsyncRead>(reader: R, len: u64) -> ReaderStream<R> {
-        let capacity =
-            usize::try_from(len).map_or(FILE_CHUNK_SIZE, |len| len.clamp(1, FILE_CHUNK_SIZE));
-        ReaderStream::with_capacity(reader, capacity)
-    }
-
     /// Creates a new [`HttpBody`] from a `Stream<Item = Bytes>`.
     #[inline]
     pub fn stream_bytes<S>(stream: S) -> HttpBody
@@ -540,35 +528,5 @@ mod tests {
         let sizes = chunk_sizes(HttpBody::file(file)).await;
 
         assert_eq!(sizes, [FILE_CHUNK_SIZE, FILE_CHUNK_SIZE, 7]);
-    }
-
-    #[tokio::test]
-    async fn it_reads_file_of_known_length_to_its_end() {
-        for len in [0, 1, FILE_CHUNK_SIZE, FILE_CHUNK_SIZE + 1] {
-            let (_temp, file) = file_of(len).await;
-
-            let body = HttpBody::stream(HttpBody::file_reader(file, len as u64));
-            let sizes = chunk_sizes(body).await;
-
-            assert_eq!(sizes.iter().sum::<usize>(), len);
-            assert!(sizes.iter().all(|size| *size <= FILE_CHUNK_SIZE));
-        }
-    }
-
-    #[tokio::test]
-    async fn it_sizes_the_chunk_by_a_small_length() {
-        // The reader holds more than `len`, so the first read shows how large the chunk is
-        let content = vec![b'a'; FILE_CHUNK_SIZE * 2];
-
-        for (len, chunk) in [(0, 1), (100, 100), (u64::MAX, FILE_CHUNK_SIZE)] {
-            let body = HttpBody::stream(HttpBody::file_reader(
-                std::io::Cursor::new(content.clone()),
-                len,
-            ));
-            let sizes = chunk_sizes(body).await;
-
-            assert_eq!(sizes[0], chunk);
-            assert_eq!(sizes.iter().sum::<usize>(), content.len());
-        }
     }
 }
