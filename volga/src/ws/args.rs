@@ -63,6 +63,9 @@ impl From<Message> for tungstenite::Message {
     }
 }
 
+// `FromStr` in its place would break the callers of `try_from`. The lint is new in clippy
+// 1.101, and an older clippy does not know its name
+#[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for Message {
     type Error = Error;
 

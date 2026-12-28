@@ -45,11 +45,15 @@ Some compile errors are part of volga's contract: a derive's own diagnostics, th
 extractors that cannot read one request together. Only messages volga writes itself are
 asserted: what rustc says on its own belongs to the compiler and changes between toolchains.
 
-- The cases in `ui/claims`, `ui/di`, `ui/extractors`, `ui/http_header`, `ui/middleware` and
-  `ui/validate` run through `trybuild`, against their `.stderr` files.
-- The cases in `ui/extractor_combinations` have no `.stderr`. Their error comes from a `const`
-  block that only `cargo build` evaluates, so `compile_fail.rs` builds them itself and asserts the
-  message alone; see [Extraction](../design/extraction.md#extractors-that-cannot-read-one-request-together).
+- The cases in `ui/claims`, `ui/http_header` and `ui/validate` run through `trybuild`, against
+  their `.stderr` files.
+- The cases in `ui/di`, `ui/extractor_combinations`, `ui/extractors` and `ui/middleware` have no
+  `.stderr`. rustc frames their errors with text of its own, which changes with a Rust release, so
+  `compile_fail.rs` builds them itself and looks for the text volga writes: the message, the label
+  and the notes. A new case is added to the list of its group there, and a changed text of a
+  `#[diagnostic::on_unimplemented]` is changed there too. The cases of `ui/extractor_combinations`
+  have to be built for another reason as well; see
+  [Extraction](../design/extraction.md#extractors-that-cannot-read-one-request-together).
 - The `compile_error!` guards that require an HTTP transport cannot be switched off per case, so
   CI checks them with `cargo check --no-default-features`, which is expected to fail.
 
