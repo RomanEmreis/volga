@@ -11,6 +11,9 @@ description, the changelog, and releases.
   and migration guidance is highly appreciated.
 - Keep a pull request focused and reasonably small. Add tests where it makes sense, and say why
   the change is needed, not just what changed.
+- Sign every commit: `main` accepts only commits with a verified signature, so one unsigned
+  commit blocks the merge. An SSH key is enough; GitHub describes
+  [how to set it up](https://docs.github.com/en/authentication/managing-commit-signature-verification/telling-git-about-your-signing-key).
 - Draft pull requests are fine for early feedback.
 
 The project is maintained by a small team, often one person, so a review can take a few days.
