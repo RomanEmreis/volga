@@ -10,13 +10,16 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 use volga::{ShutdownHandle, ok, test::TestServer};
 
 /// How long anything here is waited for before the test fails rather than hangs
 const WAIT: Duration = Duration::from_secs(10);
 
-/// How long `/slow` takes to answer
+/// How long `/slow` takes to answer once the shutdown has started
 const SLOW: Duration = Duration::from_millis(300);
 
 /// What the handlers of `server` report
@@ -25,6 +28,8 @@ struct Flags {
     started: AtomicUsize,
     finished: AtomicBool,
     dropped: AtomicBool,
+    /// Lets `/held` answer
+    release: Notify,
 }
 
 impl Flags {
@@ -59,18 +64,30 @@ impl Drop for DropFlag {
     }
 }
 
-/// A server whose `/slow` handler answers after `SLOW`, and whose `/pending` handler never does
+/// A server whose `/slow` handler answers `SLOW` after the shutdown starts, whose `/held` handler
+/// answers when the test releases it, and whose `/pending` handler never does. Each is in flight
+/// from its start until then, however late the test resumes
 async fn server(flags: Arc<Flags>, shutdown_timeout: Duration) -> TestServer {
     TestServer::builder()
         .configure(move |app| app.with_shutdown_timeout(shutdown_timeout))
         .setup(move |app| {
             let slow = flags.clone();
-            app.map_get("/slow", move || {
+            app.map_get("/slow", move |shutdown: ShutdownHandle| {
                 let flags = slow.clone();
                 async move {
                     flags.started.fetch_add(1, Ordering::SeqCst);
+                    shutdown.cancelled().await;
                     sleep(SLOW).await;
                     flags.finished.store(true, Ordering::SeqCst);
+                    ok!("done")
+                }
+            });
+            let held = flags.clone();
+            app.map_get("/held", move || {
+                let flags = held.clone();
+                async move {
+                    flags.started.fetch_add(1, Ordering::SeqCst);
+                    flags.release.notified().await;
                     ok!("done")
                 }
             });
@@ -240,16 +257,15 @@ async fn it_returns_once_the_app_has_shut_down_by_itself() {
 async fn it_stops_at_once_on_shutdown() {
     let flags = Arc::new(Flags::default());
     let server = server(flags.clone(), Duration::from_secs(5)).await;
-    let request = tokio::spawn(server.client().get(server.url("/slow")).send());
+    let request = tokio::spawn(server.client().get(server.url("/held")).send());
     flags.wait_started().await;
 
-    timeout(WAIT, server.shutdown())
+    // Less than the 5 seconds after which `shutdown` stops waiting for the server's task, which
+    // is how long it would take if it waited for the request
+    timeout(Duration::from_secs(4), server.shutdown())
         .await
-        .expect("the shutdown did not finish");
-    assert!(
-        !flags.finished.load(Ordering::SeqCst),
-        "shutdown waited for the request in flight"
-    );
+        .expect("shutdown waited for the request in flight");
+    flags.release.notify_one();
 
     let response = request
         .await
