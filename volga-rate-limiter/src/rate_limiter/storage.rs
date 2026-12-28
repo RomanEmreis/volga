@@ -17,7 +17,8 @@ pub(super) trait Entry {
 /// There is no background task: a sweep is run by the first check after it is due, which is
 /// one grace period after the previous sweep, or `min_interval` if that is longer. While
 /// checks go on, an idle entry is therefore kept for about two such intervals at most. The
-/// grace period of a sweep is the longest one among the limiters that share the storage.
+/// grace period of a sweep is the longest one that a check has come with so far. A limiter
+/// that shares the storage counts only after its first check.
 #[derive(Debug)]
 pub(super) struct Storage<E> {
     entries: DashMap<u64, E>,
@@ -64,14 +65,15 @@ impl<E: Entry> Storage<E> {
             self.sweep(now, due);
         }
 
-        let stale = |entry: &E| is_stale(entry, now, grace);
-        let expired = self.entries.get(&key).is_some_and(|entry| stale(&entry));
-        if expired {
-            // Asked again under the lock, since another check may have replaced it
-            self.entries.remove_if(&key, |_, entry| stale(entry));
+        match self.entries.entry(key) {
+            dashmap::Entry::Occupied(mut entry) => {
+                if is_stale(entry.get(), now, grace) {
+                    entry.insert(init());
+                }
+                entry.into_ref()
+            }
+            dashmap::Entry::Vacant(entry) => entry.insert(init()),
         }
-
-        self.entries.entry(key).or_insert_with(init)
     }
 
     /// Drops every stale entry, unless another check has taken the sweep `due` on itself
@@ -183,6 +185,17 @@ mod tests {
         touch(&storage, 2, 1100, 10);
 
         assert!(storage.entries.contains_key(&1));
+    }
+
+    #[test]
+    fn it_replaces_a_stale_entry_between_sweeps() {
+        let storage = Storage::new(1);
+        // Puts the next sweep off to 1100, so that only the check itself can replace the entry
+        touch(&storage, 1, 100, 1000);
+        touch(&storage, 2, 100, 10);
+
+        assert_eq!(storage.entry(2, 110, 10, || Seen(110)).0, 100);
+        assert_eq!(storage.entry(2, 111, 10, || Seen(111)).0, 111);
     }
 
     #[test]
