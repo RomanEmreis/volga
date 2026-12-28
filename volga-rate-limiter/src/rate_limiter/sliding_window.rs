@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn sliding_window_releases_keys_that_never_come_back() {
+    fn it_releases_keys_that_never_come_back() {
         let time = MockTimeSource::new(1000);
         let limiter =
             SlidingWindowRateLimiter::with_time_source(1, Duration::from_secs(10), time.clone());

@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn token_bucket_releases_keys_that_never_come_back() {
+    fn it_releases_keys_that_never_come_back() {
         let time = MockTimeSource::new(1000);
         let limiter = TokenBucketRateLimiter::with_time_source(1, 1.0, time.clone());
         (0..1000).for_each(|key| assert!(limiter.check(key)));

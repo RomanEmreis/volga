@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn gcra_releases_keys_that_never_come_back() {
+    fn it_releases_keys_that_never_come_back() {
         let time = MockTimeSource::new(1000);
         let limiter = GcraRateLimiter::with_time_source(1.0, 1, time.clone());
         (0..1000).for_each(|key| assert!(limiter.check(key)));
