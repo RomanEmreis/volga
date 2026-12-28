@@ -146,6 +146,9 @@ impl<T: FromHeaders> From<HeaderValue> for Header<T> {
     }
 }
 
+// `FromStr` in its place would break the callers of `try_from`. The lint is new in clippy
+// 1.101, and an older clippy does not know its name
+#[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 impl<T: FromHeaders> TryFrom<&str> for Header<T> {
     type Error = Error;
 
