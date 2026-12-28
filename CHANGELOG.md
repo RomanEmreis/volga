@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# Unreleased
+
+## Changed
+* Files are sent in chunks of up to 16 KiB instead of 4 KiB: by the static file server, `file!`, `HttpBody::file` and `206` responses. Each chunk is a read on the blocking pool, so a large file takes a quarter of the reads. A client that stops reading a large file holds more memory for it.
+* The static file server looks a file up and opens it in two trips to the blocking pool instead of five.
+
 # 0.17.0
 
 ## Added

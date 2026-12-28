@@ -41,7 +41,6 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt},
 };
-use tokio_util::io::ReaderStream;
 
 /// The one range unit a file is served in
 const BYTES: &str = "bytes";
@@ -201,7 +200,7 @@ pub(crate) fn respond(head: HttpResponse, file: File, ranged: Ranged, len: u64) 
         Ranged::Unsatisfiable => return Err(range_not_satisfiable(len)),
         Ranged::Full => {
             parts.headers.insert(CONTENT_LENGTH, len.into());
-            HttpBody::file(file)
+            HttpBody::stream(HttpBody::file_reader(file, len))
         }
         Ranged::Partial(range) => {
             parts.status = StatusCode::PARTIAL_CONTENT;
@@ -226,7 +225,7 @@ fn slice(
 ) -> impl TryStream<Ok = Bytes, Error = std::io::Error> + Send + 'static {
     stream::once(async move {
         file.seek(SeekFrom::Start(range.start)).await?;
-        Ok::<_, std::io::Error>(ReaderStream::new(file.take(range.len())))
+        Ok::<_, std::io::Error>(HttpBody::file_reader(file.take(range.len()), range.len()))
     })
     .try_flatten()
 }

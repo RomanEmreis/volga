@@ -170,7 +170,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::fs::{File, canonicalize, metadata};
+use tokio::fs::{File, metadata};
 
 use crate::headers::{
     CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderMap, HttpHeaders, LAST_MODIFIED, ResponseCaching,
@@ -549,13 +549,20 @@ async fn probe_asset(env: &HostEnv, relative: PathBuf) -> Option<Serving> {
     // validated by follows the same role, for the same reason.
     let policy = env.policy_for(&path);
 
-    // Asked first, and answered from a single `stat`: a request nothing is there for is
-    // declined here, before the two `canonicalize` calls below.
-    let metadata = metadata(&path).await.ok()?;
+    // One trip to the blocking pool for the three calls
+    let content_root = env.content_root().to_path_buf();
+    let (metadata, sanitized) = blocking(move || {
+        // Asked first, and answered from a single `stat`: a request nothing is there for is
+        // declined here, before the two `canonicalize` calls.
+        let metadata = std::fs::metadata(&path)?;
+        Ok((metadata, sanitize_path(&path, &content_root)))
+    })
+    .await
+    .ok()?;
 
     // Defence in depth. A request target is built from ordinary path components alone, so
     // it cannot climb out of the content root on its own - a symlink under the root can.
-    let (path, content_root) = match sanitize_path(path, env.content_root()).await {
+    let (path, content_root) = match sanitized {
         Ok(paths) => paths,
         Err(err) if err.status == StatusCode::FORBIDDEN => return Some(Serving::Denied),
         // It was there a syscall ago and cannot be resolved now: nothing to serve.
@@ -719,8 +726,14 @@ async fn respond_with_file_impl(
     method: &Method,
     headers: &HeaderMap,
 ) -> HttpResult {
-    let mut file = File::open(path).await?;
-    let opened = file.metadata().await?;
+    let target = path.to_path_buf();
+    let (file, opened) = blocking(move || {
+        let file = std::fs::File::open(target)?;
+        let opened = file.metadata()?;
+        Ok((file, opened))
+    })
+    .await?;
+    let mut file = File::from_std(file);
     let len = opened.len();
 
     let refreshed = if etag::same_version(probed, &opened) {
@@ -763,10 +776,26 @@ async fn respond_with_file_impl(
     range::respond(head, file, ranged, len)
 }
 
+/// Runs several file system calls in one trip to the blocking pool, where `tokio::fs` makes
+/// one for each
 #[inline]
-async fn sanitize_path(path: PathBuf, content_root: &Path) -> Result<(PathBuf, PathBuf), Error> {
-    let content_root = canonicalize(content_root).await?;
-    let path = canonicalize(&path).await?;
+async fn blocking<T, F>(calls: F) -> std::io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(calls)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Resolves `path` and `content_root`, and refuses a path outside the root
+///
+/// Blocks, so it is called through [`blocking`].
+#[inline]
+fn sanitize_path(path: &Path, content_root: &Path) -> Result<(PathBuf, PathBuf), Error> {
+    let content_root = std::fs::canonicalize(content_root)?;
+    let path = std::fs::canonicalize(path)?;
     if !path.starts_with(&content_root) {
         return Err(access_denied());
     }
@@ -1553,9 +1582,8 @@ mod tests {
     async fn it_responds_with_403_for_a_path_that_escaped_the_content_root() {
         // The resolver keeps a request target inside the content root on its own; a symlink
         // is what the check after it is for, and this is that check.
-        let escaped = sanitize_path(PathBuf::from("Cargo.toml"), Path::new("tests/static"))
-            .await
-            .unwrap_err();
+        let escaped =
+            sanitize_path(Path::new("Cargo.toml"), Path::new("tests/static")).unwrap_err();
 
         assert_eq!(escaped.status, StatusCode::FORBIDDEN);
     }
