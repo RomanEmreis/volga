@@ -18,7 +18,9 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
-use volga::{HttpRequest, HttpResult, Limit, error::Error, ok, stream, test::TestServer};
+use volga::{
+    HttpRequest, HttpResult, Limit, ShutdownHandle, error::Error, ok, stream, test::TestServer,
+};
 
 /// How many connections a test opens
 const CONNECTIONS: usize = 8;
@@ -337,10 +339,13 @@ async fn assert_shutdown_answers_streams_in_flight(mode: &str, local_streams: Li
             })
             .setup(move |app| {
                 app.map_get("/work/{n}", |n: u64| async move { ok!("{n}") });
-                app.map_get("/slow/{n}", move |n: u64| {
+                app.map_get("/slow/{n}", move |n: u64, shutdown: ShutdownHandle| {
                     let started = started.clone();
                     async move {
                         started.fetch_add(1, Ordering::SeqCst);
+                        // Every stream is in flight when the shutdown starts, however long the
+                        // last of them takes to start
+                        shutdown.cancelled().await;
                         sleep(Duration::from_millis(300)).await;
                         ok!("{n}")
                     }

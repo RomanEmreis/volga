@@ -372,27 +372,40 @@ impl TestServer {
     ///
     /// # Example
     ///
+    /// The handler signals that it has started and then waits for the shutdown itself, so the
+    /// request is in flight when the shutdown begins, however slow the machine is:
+    ///
     /// ```no_run
-    /// use std::time::Duration;
-    /// use volga::test::TestServer;
+    /// use std::{sync::Arc, time::Duration};
+    /// use tokio::sync::Notify;
+    /// use volga::{ShutdownHandle, test::TestServer};
     ///
     /// #[tokio::test]
-    /// async fn example() {
+    /// async fn a_request_in_flight_finishes() {
+    ///     let started = Arc::new(Notify::new());
+    ///     let handler_started = started.clone();
+    ///
     ///     let server = TestServer::builder()
-    ///         .configure(|app| app.with_shutdown_timeout(Duration::from_secs(1)))
-    ///         .setup(|app| {
-    ///             app.map_get("/slow", || async {
-    ///                 tokio::time::sleep(Duration::from_millis(100)).await;
-    ///                 "done"
+    ///         .configure(|app| app.with_shutdown_timeout(Duration::from_secs(5)))
+    ///         .setup(move |app| {
+    ///             app.map_get("/slow", move |shutdown: ShutdownHandle| {
+    ///                 let started = handler_started.clone();
+    ///                 async move {
+    ///                     started.notify_one();
+    ///                     // Still in flight when the shutdown starts
+    ///                     shutdown.cancelled().await;
+    ///                     "done"
+    ///                 }
     ///             });
     ///         })
     ///         .build()
     ///         .await;
     ///
     ///     let request = tokio::spawn(server.client().get(server.url("/slow")).send());
-    ///     tokio::time::sleep(Duration::from_millis(20)).await;
+    ///     started.notified().await;
     ///
     ///     server.graceful_shutdown().await.unwrap();
+    ///
     ///     let response = request.await.unwrap().unwrap();
     ///     assert_eq!(response.text().await.unwrap(), "done");
     /// }
