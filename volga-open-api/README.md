@@ -217,6 +217,12 @@ app.map_get("/search", search_by_query)
 
 Path parameters are named by the route template whatever the extractor describes; spell their types there - `{id:integer}`.
 
+### Types that check their value
+
+A type is described by deserializing it from placeholders: `0`, an empty string, and so on. A type that refuses its placeholder, such as `Uuid`, `IpAddr`, `NonZeroU32` or one with `#[serde(try_from = "..")]`, is described by what it reads: a `Uuid` is a string. What it checks is not published; describe the input by hand, with `with_request_schema` or `with_query_schema`, to add a `format`.
+
+A request body in which such a field is required has no example, since the server would refuse one with a placeholder.
+
 ### Types that contain themselves
 
 A struct that contains itself, through a `Vec` or an `Option<Box<_>>`, directly or by way of other structs, is described down to the level where it repeats. There it is published as an object without properties, with the name of the struct for a title:

@@ -13,7 +13,7 @@ use mime::{
 use super::{
     op::OpenApiOperation,
     param::OpenApiParameter,
-    schema::{FieldConstraint, OpenApiSchema, Probe, Probed, ReadAsMap},
+    schema::{FieldConstraint, OpenApiSchema, Probed, ReadAsMap, probe},
 };
 
 /// Converts a value into an HTTP status code.
@@ -614,7 +614,7 @@ impl OpenApiRouteConfig {
         match probe::<T>() {
             Probed::Shape(schema, example) => {
                 self.request_schema = Some(schema.with_title(type_display_name::<T>()));
-                self.request_example = Some(example);
+                self.request_example = example;
             }
             Probed::ReadAsMap(found) => {
                 // What is known is that a body is sent: an object, when the struct read as a
@@ -922,12 +922,6 @@ fn intern_schema_if_object_named(
     schemas.entry(name.clone()).or_insert(schema);
 
     OpenApiSchema::reference(&name)
-}
-
-fn probe<T: DeserializeOwned>() -> Probed {
-    let mut probe = Probe::new();
-    let _ = T::deserialize(&mut probe);
-    probe.finish()
 }
 
 fn type_display_name<T>() -> String {

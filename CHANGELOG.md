@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## Fixed
 * The in-memory stores of the rate limiters release the keys that never come back. An entry was evicted only when its own key was checked again, so a limiter keyed by IP address, header or query parameter grew for as long as new values arrived. Now a check also drops every entry past the eviction period, at most once per period.
 * With the `openapi` feature, mapping a route whose body or query type contains itself, such as `struct Category { children: Vec<Category> }` or one with an `Option<Box<Self>>`, no longer overflows the stack. The process was aborted at startup, whether OpenAPI was configured or not. The type is described down to the level where it repeats, which is published as an object without properties, with the name of the struct for a title. (#360)
+* A struct with a field whose type refuses an empty string or a zero, such as `Uuid`, `IpAddr` or `NonZeroU32`, is described in the OpenAPI document with all of its fields. The schema of that one field was published in place of the whole struct: a JSON body `struct User { name: String, id: Uuid }` was described as a string, and a query struct with such a field had no parameters. The example of a body in which such a field is required is left out, since the server would refuse it.
+* A body or query struct with a newtype field, such as `struct UserId(u64)`, or a `char` field is described in the OpenAPI document. It had no schema at all. A newtype is described as what it wraps, the way serde sends it, and a `char` as a string of one character.
 
 # 0.17.0
 
