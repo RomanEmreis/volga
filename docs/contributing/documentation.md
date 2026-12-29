@@ -10,6 +10,7 @@ Where each kind of documentation lives, and how doc comments are written.
 | Someone using volga | Every public item, with examples; the feature flags | Doc comments, published on [docs.rs](https://docs.rs/volga/latest/volga/) |
 | Someone learning volga | Guides by topic | The [tutorial](https://romanemreis.github.io/volga-docs/), a repository of its own, updated per release |
 | Someone running an example | Runnable apps | `examples/` |
+| Someone using `volga-open-api` | What it is and a first example; the details | Its `README.md`, which crates.io shows; `docs/openapi/` |
 | Someone working on volga | How we work, and why the code is the way it is | `docs/contributing/` and `docs/design/` |
 
 Each fact lives in one place, and the others link to it. A catalog - the extractors, the response

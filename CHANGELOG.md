@@ -7,13 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 # Unreleased
 
+## Added
+* Enums are described in the OpenAPI document. An enum without data is a string with the names it takes, and one with data is `oneOf` its variants. A body or query struct with an enum field had no schema at all. An enum with `#[serde(tag = "..")]` or `#[serde(untagged)]` does not tell serde its variants, so a field of such a type is described as any value, a tuple as well, and the fields beside it as usual; debug builds name each such field at startup. `UndescribedInput::any_values` returns them.
+* `OpenApiSchema::with_enum` lists the values a schema takes, and `OpenApiSchema::one_of` describes a value that matches one of several schemas. Both describe by hand what cannot be inferred.
+
 ## Changed
 * Files are sent in chunks of up to 16 KiB instead of 4 KiB: by the static file server, `file!`, `HttpBody::file` and `206` responses. Each chunk is a read on the blocking pool, so a large file takes a quarter of the reads. A client that stops reading a large file holds more memory for it.
 * The static file server looks a file up and opens it in two trips to the blocking pool instead of five.
+* A `serde_json::Value` field is described in the OpenAPI document as any value. It was described as an object, which a string or a number is not.
 
 ## Fixed
 * The in-memory stores of the rate limiters release the keys that never come back. An entry was evicted only when its own key was checked again, so a limiter keyed by IP address, header or query parameter grew for as long as new values arrived. Now a check also drops every entry past the eviction period, at most once per period.
 * A file that grows while it is served no longer sends more bytes than its `Content-Length`: the static file server and `file!` with a `RangeRequest` stop at the length they announced. An HTTP/2 client reset such a stream with `PROTOCOL_ERROR`.
+* With the `openapi` feature, mapping a route whose body or query type contains itself, such as `struct Category { children: Vec<Category> }` or one with an `Option<Box<Self>>`, no longer overflows the stack. The process was aborted at startup, whether OpenAPI was configured or not. The type is described down to the level where it repeats, which is published without its shape, with the name of the type for a title. A type inside another one is published the same way when describing it takes more than 1000 schemas. (#360)
+* A struct with a field whose type refuses an empty string or a zero, such as `Uuid`, `IpAddr` or `NonZeroU32`, is described in the OpenAPI document with all of its fields. The schema of that one field was published in place of the whole struct: a JSON body `struct User { name: String, id: Uuid }` was described as a string, and a query struct with such a field had no parameters. The example of a body in which such a field is required is left out, since the server would refuse it.
+* A body or query struct with a newtype field, such as `struct UserId(u64)`, or a `char` field is described in the OpenAPI document. It had no schema at all. A newtype is described as what it wraps, the way serde sends it, and a `char` as a string of one character.
 
 # 0.17.0
 

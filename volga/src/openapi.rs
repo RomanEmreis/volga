@@ -87,16 +87,48 @@ pub(super) fn renamed_route_warning(
     )
 }
 
-/// Reports a handler input an OpenAPI document describes without its fields, and how to
+/// Reports a handler input an OpenAPI document does not describe in full, and how to
 /// describe it by hand
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(super) fn undescribed_input_warning(route: &RouteKey, input: &UndescribedInput) -> String {
+    const DESCRIBE_QUERY: &str =
+        "Describe them by hand with `.open_api(|c| c.with_query_schema(..))`.";
+    const DESCRIBE_BODY: &str =
+        "Describe the body by hand with `.open_api(|c| c.with_request_schema(..))`.";
+
     let type_name = short_type_name(input.type_name());
+
+    if let Some(places) = input.any_values() {
+        let (whole, fix) = match input.kind() {
+            InputKind::QueryParameters => (
+                format!("the query parameters of `{type_name}`"),
+                DESCRIBE_QUERY,
+            ),
+            _ => (format!("its request body `{type_name}`"), DESCRIBE_BODY),
+        };
+        let places = places
+            .iter()
+            .map(|place| format!("`{place}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let described = if places.is_empty() {
+            format!("does not say what {whole} takes")
+        } else {
+            format!("describes {places} in {whole} as any value")
+        };
+
+        return format!(
+            "OpenAPI: `{} {}` {described}: it cannot be inferred from the type, as for an enum \
+             with `#[serde(tag = \"..\")]` or `#[serde(untagged)]`, or for a tuple. {fix}",
+            route.method, route.pattern
+        );
+    }
 
     let (described, fix) = match input.kind() {
         InputKind::QueryParameters => (
             format!("none of the query parameters of `{type_name}`"),
-            "Describe them by hand with `.open_api(|c| c.with_query_schema(..))`.",
+            DESCRIBE_QUERY,
         ),
         _ => {
             let shape = if input.read_as_map().is_some() {
@@ -106,7 +138,7 @@ pub(super) fn undescribed_input_warning(route: &RouteKey, input: &UndescribedInp
             };
             (
                 format!("its request body `{type_name}` as {shape}"),
-                "Describe the body by hand with `.open_api(|c| c.with_request_schema(..))`.",
+                DESCRIBE_BODY,
             )
         }
     };
@@ -1615,6 +1647,79 @@ mod tests {
                 ("/items", super::InputKind::QueryParameters),
             ]
         );
+    }
+
+    #[test]
+    fn it_names_the_places_it_describes_as_any_value() {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        #[allow(dead_code)]
+        enum Id {
+            Number(u64),
+            Name(String),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type")]
+        #[allow(dead_code)]
+        enum Payment {
+            Cash,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Order {
+            id: Id,
+            payment: Payment,
+            page: u32,
+        }
+
+        let (mut state, _) = configured_state();
+        let orders = key(Method::POST, "/orders");
+        state.on_route_mapped(
+            orders.clone(),
+            super::OpenApiRouteConfig::default()
+                .consumes_query::<Order>()
+                .consumes_json::<Order>(),
+        );
+        state.on_route_mapped(
+            key(Method::POST, "/pay"),
+            super::OpenApiRouteConfig::default().consumes_json::<Payment>(),
+        );
+
+        let warnings = |state: &OpenApiState| {
+            state
+                .undescribed_inputs()
+                .into_iter()
+                .map(|(route, input)| super::undescribed_input_warning(route, input))
+                .collect::<Vec<_>>()
+        };
+
+        let pay = "OpenAPI: `POST /pay` does not say what its request body `Payment` takes: it \
+                   cannot be inferred from the type, as for an enum with `#[serde(tag = \"..\")]` \
+                   or `#[serde(untagged)]`, or for a tuple. Describe the body by hand with \
+                   `.open_api(|c| c.with_request_schema(..))`.";
+        assert_eq!(
+            warnings(&state),
+            [
+                "OpenAPI: `POST /orders` describes `Order.id`, `Order.payment` in the query \
+                 parameters of `Order` as any value: it cannot be inferred from the type, as \
+                 for an enum with `#[serde(tag = \"..\")]` or `#[serde(untagged)]`, or for a \
+                 tuple. Describe them by hand with `.open_api(|c| c.with_query_schema(..))`.",
+                "OpenAPI: `POST /orders` describes `Order.id`, `Order.payment` in its request \
+                 body `Order` as any value: it cannot be inferred from the type, as for an enum \
+                 with `#[serde(tag = \"..\")]` or `#[serde(untagged)]`, or for a tuple. \
+                 Describe the body by hand with `.open_api(|c| c.with_request_schema(..))`.",
+                pay,
+            ]
+        );
+
+        // Describing them by hand is what the warnings ask for
+        state.update_route_config(&orders, |cfg| {
+            cfg.with_query_schema(super::OpenApiSchema::object())
+                .with_request_schema(super::OpenApiSchema::object())
+        });
+        assert_eq!(warnings(&state), [pay]);
     }
 
     #[test]

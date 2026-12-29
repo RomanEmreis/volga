@@ -3,14 +3,15 @@
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{
-        DeserializeSeed, Error as DeError, Expected, IntoDeserializer, MapAccess, SeqAccess,
-        Visitor,
+        DeserializeOwned, DeserializeSeed, EnumAccess, Error as DeError, Expected,
+        IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor, value::SeqDeserializer,
     },
 };
 use serde_json::{Map, Number, Value, json};
 use std::{
+    any::type_name,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 /// Represents OpenAPI schema.
@@ -27,6 +28,12 @@ pub struct OpenApiSchema {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) title: Option<String>,
+
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    pub(super) enum_values: Option<Vec<Value>>,
+
+    #[serde(rename = "oneOf", skip_serializing_if = "Option::is_none")]
+    pub(super) one_of: Option<Vec<OpenApiSchema>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) properties: Option<BTreeMap<String, OpenApiSchema>>,
@@ -189,6 +196,8 @@ impl OpenApiSchema {
             schema_type: None,
             format: None,
             title: None,
+            enum_values: None,
+            one_of: None,
             properties: None,
             required: None,
             additional_properties: None,
@@ -365,6 +374,31 @@ impl OpenApiSchema {
         }
     }
 
+    /// Generates schema for a value that matches exactly one of `schemas`, such as an enum
+    /// whose variants carry data
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiSchema;
+    ///
+    /// // `"cash"` or `{ "card": { "number": ".." } }`
+    /// let card = OpenApiSchema::object()
+    ///     .with_property("number", OpenApiSchema::string())
+    ///     .with_required(["number"]);
+    /// let payment = OpenApiSchema::one_of([
+    ///     OpenApiSchema::string().with_enum(["cash"]),
+    ///     OpenApiSchema::object()
+    ///         .with_property("card", card)
+    ///         .with_required(["card"]),
+    /// ]);
+    /// ```
+    pub fn one_of(schemas: impl IntoIterator<Item = OpenApiSchema>) -> Self {
+        Self {
+            one_of: Some(schemas.into_iter().collect()),
+            ..Self::empty()
+        }
+    }
+
     /// Generates schema reference
     pub fn reference(name: &str) -> Self {
         Self {
@@ -407,6 +441,16 @@ impl OpenApiSchema {
 
     /// Makes schema nullable
     pub fn nullable(mut self) -> Self {
+        if self.nullable != Some(true) {
+            // `nullable` only widens `type`: a list of values and a list of alternatives
+            // still have to name `null` themselves
+            if let Some(values) = self.enum_values.as_mut() {
+                values.push(Value::Null);
+            }
+            if let Some(schemas) = self.one_of.as_mut() {
+                schemas.push(Self::empty().with_enum([Value::Null]));
+            }
+        }
         self.nullable = Some(true);
         self
     }
@@ -438,6 +482,29 @@ impl OpenApiSchema {
         self.properties
             .get_or_insert_with(BTreeMap::new)
             .insert(name.into(), schema);
+        self
+    }
+
+    /// Sets the values this schema takes
+    ///
+    /// A nullable schema takes `null` beside them.
+    ///
+    /// # Example
+    /// ```
+    /// use volga_open_api::OpenApiSchema;
+    ///
+    /// let status = OpenApiSchema::string().with_enum(["new", "shipped"]);
+    /// ```
+    pub fn with_enum<I, T>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<Value>,
+    {
+        let mut values: Vec<Value> = values.into_iter().map(Into::into).collect();
+        if self.nullable == Some(true) && !values.contains(&Value::Null) {
+            values.push(Value::Null);
+        }
+        self.enum_values = Some(values);
         self
     }
 
@@ -494,6 +561,22 @@ impl OpenApiSchema {
         if let Some(items) = &self.items {
             items.collect_component_refs(out);
         }
+
+        for schema in self.one_of.iter().flatten() {
+            schema.collect_component_refs(out);
+        }
+    }
+
+    /// Counts this schema and every schema inside it
+    fn count(&self) -> usize {
+        let inside = self
+            .properties
+            .iter()
+            .flat_map(BTreeMap::values)
+            .chain(self.items.as_deref())
+            .chain(self.one_of.iter().flatten());
+
+        1 + inside.map(Self::count).sum::<usize>()
     }
 
     pub(super) fn component_ref_name(&self) -> Option<String> {
@@ -532,11 +615,18 @@ impl DeError for ProbeError {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Probed {
-    /// The shape of the type, and an example of it
-    Shape(OpenApiSchema, Value),
+    /// The shape of the type
+    Shape {
+        schema: OpenApiSchema,
+        /// An example of it, unless the probe knows none the type accepts
+        example: Option<Value>,
+        /// The places inside the type described as any value, because what they take cannot
+        /// be inferred. Empty when that is the type itself, `None` when there are none.
+        any_values: Option<Vec<String>>,
+    },
     /// The type is, or contains, a struct serde reads as a map - see [`ReadAsMap`]
     ReadAsMap(ReadAsMap),
-    /// Nothing: the type asked for something the probe does not describe, such as an enum
+    /// Nothing: no value of the type exists, or it asked for nothing at all
     Nothing,
 }
 
@@ -566,42 +656,369 @@ pub(super) struct ReadAsMap {
     pub(super) at_root: bool,
 }
 
+/// A type the probe is inside of, known by the type of its visitor.
+///
+/// The name of the visitor's type stands for the type itself, since a visitor is not
+/// `'static` and has no `TypeId`. It spells the generic arguments, so `Page<Page<User>>` is
+/// two types. Two types sharing a name would have the inner one described as a repeated one:
+/// with less detail, not wrongly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Level {
+    Struct(&'static str),
+    Enum(&'static str),
+    /// An option or a sequence
+    Container(&'static str),
+    /// A tuple struct of one field, which is sent as that field
+    Newtype(&'static str),
+}
+
+/// A field of a struct, or of a struct variant of an enum.
+///
+/// It is the same field wherever on the path the struct is, which keeps the number of walks
+/// down. So a field described inside a type its struct contains in turn is described
+/// elsewhere the way it was there, down to where that type repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FieldKey {
+    owner: Level,
+    variant: Option<&'static str>,
+    index: usize,
+    /// Whether the struct is inside a cut type, where options and sequences are empty
+    cut: bool,
+}
+
+/// What is known about a variant of an enum
+struct KnownVariant {
+    /// `None` when no value of the variant exists
+    schema: Option<OpenApiSchema>,
+    /// `None` when the variant refuses what the probe answers it with
+    example: Option<Value>,
+}
+
+/// Where in the type the probe is, as a warning spells it: `Order.status`, `Payment::Card`
+/// or `Payment::Transfer.iban`
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    type_name: &'static str,
+    variant: Option<&'static str>,
+    field: Option<&'static str>,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.type_name)?;
+        if let Some(variant) = self.variant {
+            write!(f, "::{variant}")?;
+        }
+        if let Some(field) = self.field {
+            write!(f, ".{field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// How many schemas a type inside another one may take before it is cut
+const MAX_NESTED_SCHEMAS: usize = 1_000;
+
+/// How long the path may get before the next struct or enum on it is cut
+const MAX_PATH: usize = 64;
+
+/// Learns the shape of `T`.
+///
+/// One walk over the type rarely tells all of it, so it is walked again for as long as a walk
+/// learns something new.
+pub(super) fn probe<T: DeserializeOwned>() -> Probed {
+    let mut probe = Probe::new();
+    loop {
+        let learned = probe.learned;
+        probe.root = None;
+        let accepted = T::deserialize(&mut probe).is_ok();
+
+        if probe.learned == learned || probe.read_as_map.is_some() {
+            return probe.finish(accepted);
+        }
+    }
+}
+
+/// Learns the shape of a type by driving its `Deserialize` impl.
+///
+/// Every value it is asked for is answered with a placeholder, such as `0` or an empty
+/// string, and `root` is what was learned about the value answered last. A value that ends
+/// in an error leaves its own schema there, or nothing when it cannot be described.
+///
+/// serde takes one answer to each question, so what takes more than one is learned over
+/// several walks, and kept in between. `learned` counts what was: a schema that something was
+/// learned inside of on this walk is not complete yet, and is not kept.
+///
+/// # Types that refuse the placeholder
+///
+/// A `Uuid` reads a string and refuses an empty one. Its schema is known by then, but the
+/// struct around it cannot be completed: there is no value of the field to go on with. So
+/// the field is kept in `refused`, and the next walk describes it from there and does not
+/// read it. A struct left without a required field ends in an error too, but only after all
+/// of its fields are described, and is then a refused field of the struct around it.
+///
+/// A sequence whose element is refused is completed as an empty one, on the same walk.
+///
+/// # Enums
+///
+/// An enum is asked for one variant a walk, until all of them are in `variants`. From then
+/// on it is answered with the first variant that gave a value.
+///
+/// # Types that contain themselves
+///
+/// An option is probed as `Some` and a sequence with one element, to see what is inside, and
+/// for a type that contains itself that would never end. So the probe keeps the `path` it is
+/// on, and a struct or an enum already on it is cut: it is published under its name alone. A
+/// value of it is still needed to complete the type around it, so it is probed once more with
+/// its options and sequences empty, which ends the walk and makes the example a value the
+/// type accepts.
+///
+/// An option or a sequence repeats on its own only when no struct or enum is in between, as
+/// in `struct Nested(Vec<Nested>)`. It is answered as empty then.
+///
+/// Types that contain one another are described along every path between them, and the paths
+/// grow much faster than the types. So a type inside another one is also cut when describing
+/// it takes more than [`MAX_NESTED_SCHEMAS`], and past [`MAX_PATH`].
 pub(super) struct Probe {
     root: Option<(OpenApiSchema, Value)>,
-    /// How far below the probed type the probe is: its fields are one level down
-    depth: usize,
+    /// The types the probe is inside of, outermost first
+    path: Vec<Level>,
+    /// Where on the path the cut type is, while the probe is inside one
+    cut_at: Option<usize>,
+    /// The types too large to describe inside another one
+    oversized: HashSet<Level>,
+    /// How many things were learned that the next walk goes on from
+    learned: usize,
+    /// The fields whose types refuse the placeholder, with what is known about each
+    refused: HashMap<FieldKey, (OpenApiSchema, Option<Value>)>,
+    /// The variants of each enum known so far, inside a cut type and outside of one
+    variants: HashMap<(Level, bool), Vec<KnownVariant>>,
+    /// The field or the variant the probe is in
+    place: Option<Place>,
+    /// The places described as any value - see [`Probed::Shape`]
+    any_values: Option<Vec<String>>,
     /// The struct read as a map the probe stopped at, if it met one
     read_as_map: Option<ReadAsMap>,
 }
 
 impl Probe {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             root: None,
-            depth: 0,
+            path: Vec::new(),
+            cut_at: None,
+            oversized: HashSet::new(),
+            learned: 0,
+            refused: HashMap::new(),
+            variants: HashMap::new(),
+            place: None,
+            any_values: None,
             read_as_map: None,
         }
     }
 
-    pub(super) fn finish(self) -> Probed {
+    fn finish(mut self, accepted: bool) -> Probed {
         // A struct read as a map anywhere inside the type leaves its shape incomplete,
         // whatever the probe gathered around it
         if let Some(read_as_map) = self.read_as_map {
             return Probed::ReadAsMap(read_as_map);
         }
-        match self.root {
-            Some((schema, example)) => Probed::Shape(schema, example),
+        match self.take_found(accepted) {
+            Some((schema, example)) => Probed::Shape {
+                schema,
+                example,
+                any_values: self.any_values,
+            },
             None => Probed::Nothing,
         }
     }
 
-    /// Probes a value one level below the current one
-    fn descend<R>(&mut self, probe: impl FnOnce(&mut Self) -> R) -> R {
-        self.depth += 1;
+    /// Takes what was learned about the value answered last, and the example of it, if its
+    /// type accepts one: the placeholder, or `null` for an option that refused its content
+    fn take_found(&mut self, accepted: bool) -> Option<(OpenApiSchema, Option<Value>)> {
+        let (schema, example) = self.root.take()?;
+        let example = if accepted {
+            Some(example)
+        } else {
+            (schema.nullable == Some(true)).then_some(Value::Null)
+        };
+        Some((schema, example))
+    }
+
+    /// Probes what is inside of `level`
+    fn enter<R>(&mut self, level: Level, probe: impl FnOnce(&mut Self) -> R) -> R {
+        self.path.push(level);
         let value = probe(self);
-        self.depth -= 1;
+        self.path.pop();
         value
     }
+
+    /// Whether an option or a sequence is answered as empty: anywhere inside a cut type, and
+    /// where it repeats itself with no struct or enum in between
+    fn leaves_empty(&self, container: Level) -> bool {
+        self.cut_at.is_some()
+            || self
+                .path
+                .iter()
+                .rev()
+                .take_while(|level| !matches!(level, Level::Struct(_) | Level::Enum(_)))
+                .any(|level| *level == container)
+    }
+
+    /// Probes a struct or an enum, or cuts it - then it is published as `cut`, under its name
+    fn enter_named<R>(
+        &mut self,
+        level: Level,
+        name: &'static str,
+        cut: OpenApiSchema,
+        probe: impl FnOnce(&mut Self) -> Result<R, ProbeError>,
+    ) -> Result<R, ProbeError> {
+        if let Some(start) = self.cut_at {
+            // With its options and sequences empty, a type meets itself again only when it
+            // holds itself outright, and then no value of it exists
+            let within = &self.path[start..];
+            if within.contains(&level) || within.len() > MAX_PATH {
+                return Err(ProbeError("a type that always contains itself".into()));
+            }
+            return self.enter(level, probe);
+        }
+
+        let nested = self
+            .path
+            .iter()
+            .any(|level| matches!(level, Level::Struct(_) | Level::Enum(_)));
+        let mut is_cut = nested
+            && (self.path.contains(&level)
+                || self.oversized.contains(&level)
+                || self.path.len() > MAX_PATH);
+
+        if is_cut {
+            self.cut_at = Some(self.path.len());
+        }
+        let out = self.enter(level, probe);
+        self.cut_at = None;
+
+        if !is_cut
+            && nested
+            && let Some((schema, _)) = &self.root
+            && schema.count() > MAX_NESTED_SCHEMAS
+        {
+            self.oversized.insert(level);
+            is_cut = true;
+        }
+        if is_cut {
+            self.root = self
+                .root
+                .take()
+                .map(|(_, example)| (cut.with_title(name), example));
+        }
+        out
+    }
+
+    /// Probes one variant of an enum: the next one not known yet, and once all are, one that
+    /// gives a value
+    fn probe_variant<'de, V>(
+        &mut self,
+        level: Level,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, ProbeError>
+    where
+        V: Visitor<'de>,
+    {
+        let is_cut = self.cut_at.is_some();
+        let known = self.variants.entry((level, is_cut)).or_default();
+        let accepted = known.iter().position(|variant| variant.example.is_some());
+
+        // The schema of a cut enum is not published, so any value of it will do
+        let next = match accepted {
+            Some(accepted) if is_cut || known.len() == variants.len() => accepted,
+            _ => known.len(),
+        };
+        let is_new = next == known.len();
+
+        let Some(variant) = variants.get(next) else {
+            self.root = enum_schema(known).map(|schema| (schema, Value::Null));
+            return Err(ProbeError(
+                "an enum none of whose variants is accepted".into(),
+            ));
+        };
+
+        let learned = self.learned;
+        let out = visitor.visit_enum(VariantProbeAccess {
+            level,
+            place: Place {
+                type_name: name,
+                variant: Some(variant),
+                field: None,
+            },
+            variant,
+            probe: self,
+        });
+        let found = self.take_found(out.is_ok());
+
+        if is_new && self.learned == learned {
+            let (schema, example) = match &found {
+                Some((schema, example)) => (Some(schema.clone()), example.clone()),
+                None => (None, None),
+            };
+            self.learned += 1;
+            self.variants
+                .entry((level, is_cut))
+                .or_default()
+                .push(KnownVariant { schema, example });
+        }
+
+        // The enum is not known in full on a walk that learned something, so a refused variant
+        // leaves nothing to describe it by, and an accepted one only a value to go on with
+        self.root = if self.learned != learned {
+            found.and_then(|(schema, example)| Some((schema, example?)))
+        } else {
+            let known = self.variants.entry((level, is_cut)).or_default();
+            let example = found.and_then(|(_, example)| example).unwrap_or_default();
+            enum_schema(known).map(|schema| (schema, example))
+        };
+        out
+    }
+
+    /// Notes that the value the probe is at is described as any one, although its type does
+    /// not take any
+    fn note_any_value(&mut self) {
+        if self.cut_at.is_some() {
+            return;
+        }
+        let places = self.any_values.get_or_insert_default();
+        if let Some(place) = self.place.map(|place| place.to_string())
+            && !places.contains(&place)
+        {
+            places.push(place);
+        }
+    }
+}
+
+/// Describes an enum by what is known about its variants: the names of those without data in
+/// one schema, and a schema for each of the others
+fn enum_schema(variants: &[KnownVariant]) -> Option<OpenApiSchema> {
+    let mut names = Vec::new();
+    let mut schemas = Vec::new();
+    for schema in variants
+        .iter()
+        .filter_map(|variant| variant.schema.as_ref())
+    {
+        match &schema.enum_values {
+            Some(values) => names.extend(values.iter().cloned()),
+            None => schemas.push(schema.clone()),
+        }
+    }
+
+    if !names.is_empty() {
+        schemas.insert(0, OpenApiSchema::string().with_enum(names));
+    }
+    if schemas.len() > 1 {
+        return Some(OpenApiSchema::one_of(schemas));
+    }
+    schemas.pop()
 }
 
 impl<'de> Deserializer<'de> for &mut Probe {
@@ -611,7 +1028,16 @@ impl<'de> Deserializer<'de> for &mut Probe {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_unit()
+        // An untagged enum is read into a buffer, which does take any value, and refuses it
+        // once out of here
+        let is_buffer = (&visitor as &dyn Expected).to_string() == BUFFER_EXPECTING;
+
+        let out = visitor.visit_unit();
+        self.root = Some((OpenApiSchema::empty(), Value::Null));
+        if out.is_err() || is_buffer {
+            self.note_any_value();
+        }
+        out
     }
 
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -724,6 +1150,17 @@ impl<'de> Deserializer<'de> for &mut Probe {
         visitor.visit_f64(0.0)
     }
 
+    fn deserialize_char<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        let schema = OpenApiSchema::string()
+            .with_constraint(SchemaConstraint::MinSize(1))
+            .with_constraint(SchemaConstraint::MaxSize(1));
+        self.root = Some((schema, Value::String("a".into())));
+        visitor.visit_char('a')
+    }
+
     fn deserialize_str<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
@@ -744,27 +1181,44 @@ impl<'de> Deserializer<'de> for &mut Probe {
     where
         V: Visitor<'de>,
     {
-        // The inner type is probed by this very `Probe`: forwarding it to `deserialize_any`
-        // instead would answer every inner type with a unit, which a `String` (or any other
-        // typed) visitor rejects - and one rejected field drops the whole schema.
-        let out = self.descend(|probe| visitor.visit_some(probe))?;
-
-        if let Some((schema, example)) = self.root.take() {
-            self.root = Some((schema.nullable(), example));
-        } else {
-            self.root = Some((OpenApiSchema::object().nullable(), Value::Null));
+        let level = Level::Container(type_name::<V>());
+        if self.leaves_empty(level) {
+            self.root = Some((OpenApiSchema::empty().nullable(), Value::Null));
+            return visitor.visit_none();
         }
 
-        Ok(out)
+        // The inner type is probed by this very `Probe`: forwarding it to `deserialize_any`
+        // instead would answer every inner type with a unit, which a `String` (or any other
+        // typed) visitor rejects.
+        let out = self.enter(level, |probe| visitor.visit_some(probe));
+
+        self.root = match self.root.take() {
+            Some((schema, example)) => Some((schema.nullable(), example)),
+            None if out.is_ok() => Some((OpenApiSchema::object().nullable(), Value::Null)),
+            None => None,
+        };
+
+        out
     }
 
     fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(SeqProbeAccess {
-            probe: self,
-            yielded: false,
+        let level = Level::Container(type_name::<V>());
+        if self.leaves_empty(level) {
+            self.root = Some((
+                OpenApiSchema::array(OpenApiSchema::empty()),
+                Value::Array(Vec::new()),
+            ));
+            return visitor.visit_seq(SeqDeserializer::new(std::iter::empty::<()>()));
+        }
+
+        self.enter(level, |probe| {
+            visitor.visit_seq(SeqProbeAccess {
+                probe,
+                yielded: false,
+            })
         })
     }
 
@@ -787,42 +1241,74 @@ impl<'de> Deserializer<'de> for &mut Probe {
 
     fn deserialize_struct<V>(
         self,
-        _name: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        let access = StructProbeAccess {
-            fields,
-            idx: 0,
-            parent: self,
-            obj_schema: OpenApiSchema::object(),
-            example: Map::new(),
-            required: Vec::new(),
-        };
+        // Its fields are the tag and the content, and what the content takes depends on the tag
+        let expecting = (&visitor as &dyn Expected).to_string();
+        if expecting.starts_with(ADJACENTLY_TAGGED_EXPECTING) {
+            self.root = Some((OpenApiSchema::empty(), Value::Null));
+            self.note_any_value();
+            return Err(ProbeError("an adjacently tagged enum".into()));
+        }
 
-        visitor.visit_map(access)
+        let level = Level::Struct(type_name::<V>());
+        let place = Place {
+            type_name: name,
+            variant: None,
+            field: None,
+        };
+        self.enter_named(level, name, OpenApiSchema::object(), |probe| {
+            visitor.visit_map(StructProbeAccess::new(probe, level, place, fields))
+        })
     }
 
-    fn deserialize_enum<V>(
+    fn deserialize_newtype_struct<V>(
         self,
         _name: &'static str,
-        _variants: &'static [&'static str],
-        _visitor: V,
+        visitor: V,
     ) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        Err(ProbeError(
-            "enums are not supported for automatic schema inference".into(),
-        ))
+        let level = Level::Newtype(type_name::<V>());
+
+        // One that holds itself with nothing but newtypes in between has no value
+        let endless = self
+            .path
+            .iter()
+            .rev()
+            .take_while(|level| matches!(level, Level::Newtype(_)))
+            .any(|outer| *outer == level);
+
+        if endless {
+            return Err(ProbeError("a newtype that always contains itself".into()));
+        }
+
+        self.enter(level, |probe| visitor.visit_newtype_struct(probe))
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        let level = Level::Enum(type_name::<V>());
+        self.enter_named(level, name, OpenApiSchema::empty(), |probe| {
+            probe.probe_variant(level, name, variants, visitor)
+        })
     }
 
     serde::forward_to_deserialize_any! {
-        char bytes byte_buf unit unit_struct
-        newtype_struct tuple tuple_struct identifier ignored_any
+        bytes byte_buf unit unit_struct tuple tuple_struct identifier ignored_any
     }
 }
 
@@ -839,27 +1325,125 @@ impl<'de, 'a> SeqAccess<'de> for SeqProbeAccess<'a> {
         T: DeserializeSeed<'de>,
     {
         if self.yielded {
-            if let Some((item_schema, item_example)) = self.probe.root.take() {
-                self.probe.root = Some((
-                    OpenApiSchema::array(item_schema),
-                    Value::Array(vec![item_example]),
-                ));
-            } else {
-                self.probe.root = Some((
-                    OpenApiSchema::array(OpenApiSchema::object()),
-                    Value::Array(vec![]),
-                ));
-            }
             return Ok(None);
         }
-
         self.yielded = true;
-        let v = self.probe.descend(|probe| seed.deserialize(probe))?;
-        Ok(Some(v))
+
+        let item = seed.deserialize(&mut *self.probe);
+        let (schema, example) = match self.probe.take_found(item.is_ok()) {
+            Some(found) => found,
+            None if item.is_ok() => (OpenApiSchema::object(), None),
+            // Nothing is known about the element, so nothing is about the sequence
+            None => return item.map(Some),
+        };
+        self.probe.root = Some((
+            OpenApiSchema::array(schema),
+            Value::Array(example.into_iter().collect()),
+        ));
+
+        // A refused element leaves the sequence empty
+        Ok(item.ok())
+    }
+}
+
+/// Answers an enum with one of its variants
+struct VariantProbeAccess<'a> {
+    probe: &'a mut Probe,
+    level: Level,
+    place: Place,
+    variant: &'static str,
+}
+
+impl VariantProbeAccess<'_> {
+    /// Describes the variant by what was found out about its data: an object whose one key is
+    /// the name of the variant
+    fn wrap(&mut self, accepted: bool) {
+        self.probe.root = self.probe.take_found(accepted).map(|(data, example)| {
+            let mut schema = OpenApiSchema::object()
+                .with_property(self.variant, data)
+                .with_required([self.variant]);
+            schema.additional_properties = Some(false);
+
+            (schema, json!({ self.variant: example }))
+        });
+    }
+}
+
+impl<'de> EnumAccess<'de> for VariantProbeAccess<'_> {
+    type Error = ProbeError;
+    type Variant = Self;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self), Self::Error>
+    where
+        V: DeserializeSeed<'de>,
+    {
+        let variant = seed.deserialize(self.variant.into_deserializer())?;
+        Ok((variant, self))
+    }
+}
+
+impl<'de> VariantAccess<'de> for VariantProbeAccess<'_> {
+    type Error = ProbeError;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        self.probe.root = Some((
+            OpenApiSchema::string().with_enum([self.variant]),
+            self.variant.into(),
+        ));
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T>(mut self, seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: DeserializeSeed<'de>,
+    {
+        let outer = self.probe.place.replace(self.place);
+        let data = seed.deserialize(&mut *self.probe);
+        self.probe.place = outer;
+
+        self.wrap(data.is_ok());
+        data
+    }
+
+    fn tuple_variant<V>(mut self, len: usize, _visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        // OpenAPI 3.0 has one schema for all the items of an array, so only their number is
+        // described
+        let schema = OpenApiSchema::array(OpenApiSchema::empty())
+            .with_constraint(SchemaConstraint::MinSize(len))
+            .with_constraint(SchemaConstraint::MaxSize(len));
+        self.probe.root = Some((schema, Value::Null));
+
+        let outer = self.probe.place.replace(self.place);
+        self.probe.note_any_value();
+        self.probe.place = outer;
+
+        self.wrap(false);
+        Err(ProbeError("a tuple variant".into()))
+    }
+
+    fn struct_variant<V>(
+        mut self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        let data = visitor.visit_map(StructProbeAccess::new(
+            self.probe, self.level, self.place, fields,
+        ));
+
+        self.wrap(data.is_ok());
+        data
     }
 }
 
 struct StructProbeAccess<'a> {
+    level: Level,
+    place: Place,
     fields: &'static [&'static str],
     idx: usize,
     parent: &'a mut Probe,
@@ -869,6 +1453,53 @@ struct StructProbeAccess<'a> {
     required: Vec<String>,
 }
 
+impl<'a> StructProbeAccess<'a> {
+    fn new(
+        parent: &'a mut Probe,
+        level: Level,
+        place: Place,
+        fields: &'static [&'static str],
+    ) -> Self {
+        Self {
+            level,
+            place,
+            fields,
+            idx: 0,
+            parent,
+            obj_schema: OpenApiSchema::object(),
+            example: Map::new(),
+            required: Vec::new(),
+        }
+    }
+
+    /// The field the probe is at
+    fn field_key(&self) -> FieldKey {
+        FieldKey {
+            owner: self.level,
+            variant: self.place.variant,
+            index: self.idx,
+            cut: self.parent.cut_at.is_some(),
+        }
+    }
+
+    /// Adds the field the probe is at to the struct, and moves on to the next one
+    fn describe(&mut self, (schema, example): (OpenApiSchema, Option<Value>)) {
+        let field = self.fields[self.idx];
+        self.idx += 1;
+
+        if schema.nullable != Some(true) && example != Some(Value::Null) {
+            self.required.push(field.to_string());
+        }
+        self.obj_schema
+            .properties
+            .get_or_insert_with(BTreeMap::new)
+            .insert(field.to_string(), schema);
+        if let Some(example) = example {
+            self.example.insert(field.to_string(), example);
+        }
+    }
+}
+
 impl<'de, 'a> MapAccess<'de> for StructProbeAccess<'a> {
     type Error = ProbeError;
 
@@ -876,6 +1507,11 @@ impl<'de, 'a> MapAccess<'de> for StructProbeAccess<'a> {
     where
         K: DeserializeSeed<'de>,
     {
+        while let Some(found) = self.parent.refused.get(&self.field_key()) {
+            let found = found.clone();
+            self.describe(found);
+        }
+
         if self.idx >= self.fields.len() {
             let schema = self.obj_schema.clone().with_required(self.required.clone());
             let ex = Value::Object(std::mem::take(&mut self.example));
@@ -893,37 +1529,40 @@ impl<'de, 'a> MapAccess<'de> for StructProbeAccess<'a> {
     where
         V: DeserializeSeed<'de>,
     {
-        let field = self.fields[self.idx];
-        self.idx += 1;
+        let place = Place {
+            field: Some(self.fields[self.idx]),
+            ..self.place
+        };
+        let outer = self.parent.place.replace(place);
+        let learned = self.parent.learned;
+        let value = seed.deserialize(&mut *self.parent);
+        self.parent.place = outer;
 
-        let v = self.parent.descend(|probe| seed.deserialize(probe))?;
-
-        if let Some((field_schema, field_example)) = self.parent.root.take() {
-            let is_required = field_schema.nullable != Some(true) && field_example != Value::Null;
-            self.obj_schema = self
-                .obj_schema
-                .clone()
-                .with_property(field.to_string(), field_schema);
-
-            self.example.insert(field.to_string(), field_example);
-            if is_required {
-                self.required.push(field.to_string());
+        match (self.parent.take_found(value.is_ok()), &value) {
+            (Some(found), Ok(_)) => self.describe(found),
+            (None, Ok(_)) => self.describe((OpenApiSchema::object(), Some(Value::Null))),
+            // The struct ends here, and the next walk goes past the field
+            (Some(found), Err(_)) if self.parent.learned == learned => {
+                let field = self.field_key();
+                self.parent.refused.insert(field, found);
+                self.parent.learned += 1;
             }
-        } else {
-            self.obj_schema = self
-                .obj_schema
-                .clone()
-                .with_property(field.to_string(), OpenApiSchema::object());
-
-            self.example.insert(field.to_string(), Value::Null);
+            (_, Err(_)) => {}
         }
 
-        Ok(v)
+        value
     }
 }
 
 /// What the visitor serde's derive writes for a struct expects, up to the struct's name
 const STRUCT_EXPECTING: &str = "struct ";
+
+/// What it expects for an enum with `#[serde(tag = "..", content = "..")]`, which is read as
+/// a struct of these two fields
+const ADJACENTLY_TAGGED_EXPECTING: &str = "adjacently tagged enum ";
+
+/// What serde's buffer for a value it has to look at more than once expects
+const BUFFER_EXPECTING: &str = "any value";
 
 /// An empty map, which asks for one key first to learn whether it is a struct read as one
 struct MapProbeAccess<'a> {
@@ -957,8 +1596,13 @@ impl<'de, 'a> MapAccess<'de> for MapProbeAccess<'a> {
 
         self.probe.read_as_map.get_or_insert(ReadAsMap {
             expecting,
-            at_root: self.probe.depth == 0,
+            at_root: self
+                .probe
+                .path
+                .iter()
+                .all(|level| matches!(level, Level::Newtype(_))),
         });
+        self.probe.root = None;
 
         // The struct cannot be completed without its fields, and neither can anything it
         // sits in, so the probe stops here rather than guess at the rest
@@ -1007,21 +1651,21 @@ impl<'de, 'a> Deserializer<'de> for KeyProbe<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeSet, HashMap};
+    use std::{
+        collections::{BTreeSet, HashMap},
+        net::IpAddr,
+        num::NonZeroU32,
+    };
 
     impl Probed {
-        fn shape(self) -> Option<(OpenApiSchema, Value)> {
+        fn shape(self) -> Option<(OpenApiSchema, Option<Value>)> {
             match self {
-                Probed::Shape(schema, example) => Some((schema, example)),
+                Probed::Shape {
+                    schema, example, ..
+                } => Some((schema, example)),
                 _ => None,
             }
         }
-    }
-
-    fn probe<T: serde::de::DeserializeOwned>() -> Probed {
-        let mut probe = Probe::new();
-        let _ = T::deserialize(&mut probe);
-        probe.finish()
     }
 
     #[derive(Deserialize)]
@@ -1086,13 +1730,13 @@ mod tests {
 
     #[test]
     fn probe_describes_a_map_as_an_object() {
-        let Probed::Shape(schema, example) = probe::<HashMap<String, u32>>() else {
+        let Some((schema, example)) = probe::<HashMap<String, u32>>().shape() else {
             panic!("a map should be described");
         };
 
         assert_eq!(schema.schema_type.as_deref(), Some("object"));
         assert!(schema.properties.is_none());
-        assert_eq!(example, json!({}));
+        assert_eq!(example, Some(json!({})));
     }
 
     #[test]
@@ -1125,7 +1769,7 @@ mod tests {
 
     #[test]
     fn probe_describes_a_map_with_identifier_keys_as_an_object() {
-        let Probed::Shape(schema, _) = probe::<HashMap<Label, String>>() else {
+        let Some((schema, _)) = probe::<HashMap<Label, String>>().shape() else {
             panic!("a map should be described");
         };
 
@@ -1163,7 +1807,7 @@ mod tests {
             page: u32,
         }
 
-        let Probed::Shape(schema, _) = probe::<Search>() else {
+        let Some((schema, _)) = probe::<Search>().shape() else {
             panic!("the struct should be taken for a map");
         };
 
@@ -1171,15 +1815,1020 @@ mod tests {
         assert!(schema.properties.is_none());
     }
 
+    /// Renders what the probe found the way it is published
+    fn published<T: DeserializeOwned>() -> (Value, Option<Value>) {
+        let (schema, example) = probe::<T>().shape().expect("schema should be produced");
+        (serde_json::to_value(schema).unwrap(), example)
+    }
+
+    /// Renders what the probe found, checking that the example is one the type accepts
+    fn published_with_example<T: DeserializeOwned>() -> (Value, Value) {
+        let (schema, example) = published::<T>();
+        let example = example.expect("example should be produced");
+        assert!(serde_json::from_value::<T>(example.clone()).is_ok());
+        (schema, example)
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Category {
+        name: String,
+        children: Vec<Category>,
+    }
+
     #[test]
-    fn probe_reports_nothing_for_an_enum() {
+    fn it_describes_a_struct_that_repeats_in_a_sequence() {
+        let (schema, example) = published_with_example::<Category>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "children": {
+                        "type": "array",
+                        "items": { "type": "object", "title": "Category" }
+                    }
+                },
+                "required": ["name", "children"]
+            })
+        );
+        assert_eq!(
+            example,
+            json!({ "name": "", "children": [{ "name": "", "children": [] }] })
+        );
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_in_an_option() {
         #[derive(Deserialize)]
         #[allow(dead_code)]
-        enum Kind {
-            One,
+        struct Comment {
+            text: String,
+            reply_to: Option<Box<Comment>>,
         }
 
-        assert!(matches!(probe::<Kind>(), Probed::Nothing));
+        let (schema, example) = published_with_example::<Comment>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "reply_to": { "type": "object", "title": "Comment", "nullable": true }
+                },
+                "required": ["text"]
+            })
+        );
+        assert_eq!(
+            example,
+            json!({ "text": "", "reply_to": { "text": "", "reply_to": null } })
+        );
+    }
+
+    #[test]
+    fn it_describes_structs_that_repeat_through_one_another() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Folder {
+            files: Vec<File>,
+            owner: Inner,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct File {
+            size: u64,
+            folder: Option<Box<Folder>>,
+        }
+
+        let (schema, _) = published_with_example::<Folder>();
+
+        let file = &schema["properties"]["files"]["items"];
+        assert_eq!(file["properties"]["size"]["type"], "integer");
+        assert_eq!(
+            file["properties"]["folder"],
+            json!({ "type": "object", "title": "Folder", "nullable": true })
+        );
+        // What comes after the repeated struct is described as usual
+        assert_eq!(
+            schema["properties"]["owner"]["properties"]["name"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_in_several_fields() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Tree {
+            left: Option<Box<Tree>>,
+            right: Option<Box<Tree>>,
+            value: u32,
+        }
+
+        let (schema, _) = published_with_example::<Tree>();
+
+        let repeated = json!({ "type": "object", "title": "Tree", "nullable": true });
+        assert_eq!(schema["properties"]["left"], repeated);
+        assert_eq!(schema["properties"]["right"], repeated);
+        assert_eq!(schema["properties"]["value"]["type"], "integer");
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_below_the_probed_type() {
+        let (schema, _) = published::<Vec<Category>>();
+
+        let children = &schema["items"]["properties"]["children"];
+        assert_eq!(
+            children["items"],
+            json!({ "type": "object", "title": "Category" })
+        );
+    }
+
+    #[test]
+    fn it_describes_a_type_that_repeats_without_a_struct() {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        #[allow(dead_code)]
+        struct Nested(Vec<Nested>);
+
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        #[allow(dead_code)]
+        struct Chain(Option<Box<Chain>>);
+
+        let (schema, example) = published_with_example::<Nested>();
+        assert_eq!(
+            schema,
+            json!({ "type": "array", "items": { "type": "array", "items": {} } })
+        );
+        assert_eq!(example, json!([[]]));
+
+        let (schema, example) = published_with_example::<Chain>();
+        assert_eq!(schema, json!({ "nullable": true }));
+        assert_eq!(example, Value::Null);
+    }
+
+    #[test]
+    fn it_reports_nothing_for_a_struct_no_value_of_which_exists() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Endless {
+            inner: Box<Endless>,
+        }
+
+        assert!(matches!(probe::<Endless>(), Probed::Nothing));
+    }
+
+    #[test]
+    fn it_describes_a_repeated_struct_that_refuses_an_empty_sequence() {
+        fn non_empty<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<u32>, D::Error> {
+            struct NonEmpty;
+
+            impl<'de> Visitor<'de> for NonEmpty {
+                type Value = Vec<u32>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a sequence that is not empty")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u32>, A::Error> {
+                    let first = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                    let mut out = vec![first];
+                    while let Some(next) = seq.next_element()? {
+                        out.push(next);
+                    }
+                    Ok(out)
+                }
+            }
+
+            de.deserialize_seq(NonEmpty)
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Node {
+            children: Vec<Node>,
+            #[serde(deserialize_with = "non_empty")]
+            weights: Vec<u32>,
+        }
+
+        let (schema, example) = published_with_example::<Node>();
+
+        assert_eq!(
+            schema["properties"],
+            json!({
+                "children": {
+                    "type": "array",
+                    "items": { "type": "object", "title": "Node" }
+                },
+                "weights": { "type": "array", "items": { "type": "integer" } }
+            })
+        );
+        assert_eq!(example, json!({ "children": [], "weights": [0] }));
+    }
+
+    #[test]
+    fn it_reports_a_struct_read_as_a_map_inside_one_that_repeats() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Page {
+            children: Vec<Page>,
+            flat: Flat,
+        }
+
+        let Probed::ReadAsMap(found) = probe::<Page>() else {
+            panic!("a struct read as a map should be reported");
+        };
+
+        assert_eq!(found.expecting, "struct Flat");
+        assert!(!found.at_root);
+    }
+
+    #[test]
+    fn it_describes_in_full_a_type_used_more_than_once() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Page<T> {
+            items: Vec<T>,
+            first: Option<T>,
+        }
+
+        // One generic struct inside another instance of itself, and the same struct in two
+        // fields: nothing here contains itself
+        let (schema, _) = published::<Page<Page<Inner>>>();
+
+        let inner = json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"]
+        });
+        for page in [
+            &schema["properties"]["items"]["items"],
+            &schema["properties"]["first"],
+        ] {
+            assert_eq!(page["properties"]["items"]["items"], inner);
+            assert_eq!(
+                page["properties"]["first"]["properties"],
+                inner["properties"]
+            );
+        }
+    }
+
+    #[test]
+    fn it_describes_a_struct_with_a_field_that_refuses_the_placeholder() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct First {
+            ip: IpAddr,
+            name: String,
+            count: NonZeroU32,
+            page: u32,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Last {
+            name: String,
+            count: NonZeroU32,
+            page: u32,
+            ip: IpAddr,
+        }
+
+        for (schema, example) in [published::<First>(), published::<Last>()] {
+            assert_eq!(schema["type"], "object");
+            assert_eq!(
+                schema["properties"],
+                json!({
+                    "count": { "type": "integer" },
+                    "ip": { "type": "string" },
+                    "name": { "type": "string" },
+                    "page": { "type": "integer" }
+                })
+            );
+            assert_eq!(schema["required"].as_array().map(Vec::len), Some(4));
+            // The probe knows no value of `ip` the server would accept
+            assert!(example.is_none());
+        }
+    }
+
+    #[test]
+    fn it_gives_an_example_without_the_value_an_option_or_a_sequence_refuses() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Rule {
+            name: String,
+            from: Option<IpAddr>,
+            to: Vec<IpAddr>,
+        }
+
+        let (schema, example) = published_with_example::<Rule>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "from": { "type": "string", "nullable": true },
+                    "to": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["name", "to"]
+            })
+        );
+        assert_eq!(example, json!({ "name": "", "from": null, "to": [] }));
+    }
+
+    #[test]
+    fn it_describes_structs_around_a_field_that_refuses_the_placeholder() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Host {
+            ip: IpAddr,
+            name: String,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Network {
+            gateway: Host,
+            hosts: Vec<Host>,
+            backup: Option<Host>,
+            name: String,
+        }
+
+        let (schema, example) = published::<Network>();
+
+        let host = json!({
+            "ip": { "type": "string" },
+            "name": { "type": "string" }
+        });
+        let properties = &schema["properties"];
+        assert_eq!(properties["gateway"]["properties"], host);
+        assert_eq!(properties["hosts"]["items"]["properties"], host);
+        assert_eq!(properties["backup"]["properties"], host);
+        assert_eq!(properties["backup"]["nullable"], true);
+        assert_eq!(properties["name"]["type"], "string");
+        assert_eq!(schema["required"], json!(["gateway", "hosts", "name"]));
+        assert!(example.is_none());
+
+        let (schema, example) = published_with_example::<Vec<Host>>();
+        assert_eq!(schema["items"]["properties"], host);
+        assert_eq!(example, json!([]));
+    }
+
+    #[test]
+    fn it_describes_a_struct_whose_value_is_checked_after_its_fields() {
+        #[derive(Deserialize)]
+        struct RawRange {
+            from: u32,
+            to: u32,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(try_from = "RawRange")]
+        struct Range;
+
+        impl TryFrom<RawRange> for Range {
+            type Error = &'static str;
+
+            fn try_from(raw: RawRange) -> Result<Self, Self::Error> {
+                (raw.from < raw.to).then_some(Self).ok_or("an empty range")
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Report {
+            range: Range,
+            title: String,
+        }
+
+        let (schema, example) = published::<Report>();
+
+        assert_eq!(
+            schema["properties"]["range"]["properties"],
+            json!({ "from": { "type": "integer" }, "to": { "type": "integer" } })
+        );
+        assert_eq!(schema["properties"]["title"]["type"], "string");
+        assert!(example.is_none());
+
+        let (schema, example) = published::<Range>();
+        assert_eq!(schema["type"], "object");
+        assert!(example.is_none());
+    }
+
+    #[test]
+    fn it_leaves_a_refused_field_with_a_default_out_of_the_example() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Bind {
+            #[serde(default = "localhost")]
+            ip: IpAddr,
+            port: u16,
+        }
+
+        fn localhost() -> IpAddr {
+            IpAddr::from([127, 0, 0, 1])
+        }
+
+        let (schema, example) = published_with_example::<Bind>();
+
+        assert_eq!(schema["properties"]["ip"]["type"], "string");
+        assert_eq!(example, json!({ "port": 0 }));
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_beside_a_refused_field() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Host {
+            ip: IpAddr,
+            peers: Vec<Host>,
+            via: Option<Box<Host>>,
+        }
+
+        let (schema, example) = published::<Host>();
+
+        assert_eq!(
+            schema["properties"],
+            json!({
+                "ip": { "type": "string" },
+                "peers": {
+                    "type": "array",
+                    "items": { "type": "object", "title": "Host" }
+                },
+                "via": { "type": "object", "title": "Host", "nullable": true }
+            })
+        );
+        assert!(example.is_none());
+    }
+
+    #[test]
+    fn it_reports_a_struct_read_as_a_map_beside_a_refused_field() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Listing {
+            ip: IpAddr,
+            flats: Vec<Flat>,
+        }
+
+        assert!(matches!(probe::<Listing>(), Probed::ReadAsMap(_)));
+    }
+
+    #[test]
+    fn it_describes_a_newtype_as_what_it_wraps() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct UserId(u64);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Address(IpAddr);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Tags(Vec<String>);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Owner(Inner);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct User {
+            id: UserId,
+            invited_by: Option<UserId>,
+            seen_from: Vec<Address>,
+            tags: Tags,
+            owner: Owner,
+        }
+
+        let (schema, example) = published_with_example::<User>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "invited_by": { "type": "integer", "nullable": true },
+                    "seen_from": { "type": "array", "items": { "type": "string" } },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "owner": {
+                        "type": "object",
+                        "properties": { "name": { "type": "string" } },
+                        "required": ["name"]
+                    }
+                },
+                "required": ["id", "seen_from", "tags", "owner"]
+            })
+        );
+        assert_eq!(
+            example,
+            json!({
+                "id": 0,
+                "invited_by": 0,
+                "seen_from": [],
+                "tags": [""],
+                "owner": { "name": "" }
+            })
+        );
+
+        let (schema, _) = published_with_example::<Owner>();
+        assert_eq!(schema["properties"]["name"]["type"], "string");
+    }
+
+    #[test]
+    fn it_describes_a_char_as_a_string_of_one_character() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Grade {
+            letter: char,
+            points: u32,
+        }
+
+        let (schema, example) = published_with_example::<Grade>();
+
+        assert_eq!(
+            schema["properties"],
+            json!({
+                "letter": { "type": "string", "minLength": 1, "maxLength": 1 },
+                "points": { "type": "integer" }
+            })
+        );
+        assert_eq!(example, json!({ "letter": "a", "points": 0 }));
+    }
+
+    #[test]
+    fn it_describes_a_newtype_that_repeats() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Nested(Vec<Nested>);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Children(Vec<Item>);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Item {
+            name: String,
+            children: Children,
+        }
+
+        let (schema, example) = published_with_example::<Nested>();
+        assert_eq!(
+            schema,
+            json!({ "type": "array", "items": { "type": "array", "items": {} } })
+        );
+        assert_eq!(example, json!([[]]));
+
+        let (schema, _) = published_with_example::<Item>();
+        assert_eq!(
+            schema["properties"]["children"],
+            json!({ "type": "array", "items": { "type": "object", "title": "Item" } })
+        );
+    }
+
+    #[test]
+    fn it_reports_nothing_for_a_newtype_no_value_of_which_exists() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Endless(Box<Endless>);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Ping(Box<Pong>);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Pong {
+            ping: Ping,
+        }
+
+        assert!(matches!(probe::<Endless>(), Probed::Nothing));
+        assert!(matches!(probe::<Ping>(), Probed::Nothing));
+    }
+
+    #[test]
+    fn it_reports_a_struct_read_as_a_map_a_newtype_wraps() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Body(Flat);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Bodies(Vec<Flat>);
+
+        // A newtype is sent as what it wraps, so the struct is the probed type itself
+        let Probed::ReadAsMap(found) = probe::<Body>() else {
+            panic!("a struct read as a map should be reported");
+        };
+        assert!(found.at_root);
+
+        let Probed::ReadAsMap(found) = probe::<Bodies>() else {
+            panic!("a struct read as a map should be reported");
+        };
+        assert!(!found.at_root);
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum Status {
+        NewOrder,
+        Shipped,
+        #[serde(skip)]
+        Internal,
+    }
+
+    #[test]
+    fn it_describes_an_enum_without_data_as_its_names() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Order {
+            id: u64,
+            status: Status,
+            previous: Option<Status>,
+            history: Vec<Status>,
+        }
+
+        let (schema, example) = published_with_example::<Order>();
+
+        let names = json!(["new_order", "shipped"]);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "status": { "type": "string", "enum": names },
+                    "previous": {
+                        "type": "string",
+                        "enum": ["new_order", "shipped", null],
+                        "nullable": true
+                    },
+                    "history": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": names }
+                    }
+                },
+                "required": ["id", "status", "history"]
+            })
+        );
+        assert_eq!(
+            example,
+            json!({
+                "id": 0,
+                "status": "new_order",
+                "previous": "new_order",
+                "history": ["new_order"]
+            })
+        );
+    }
+
+    #[test]
+    fn it_describes_an_enum_with_data_as_one_of_its_variants() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Payment {
+            Card(Inner),
+            Cash,
+            Voucher(IpAddr),
+            Transfer { iban: String, status: Status },
+            Split(u32, u32),
+            Later,
+        }
+
+        let (schema, example) = published_with_example::<Payment>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "oneOf": [
+                    { "type": "string", "enum": ["Cash", "Later"] },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "Card": {
+                                "type": "object",
+                                "properties": { "name": { "type": "string" } },
+                                "required": ["name"]
+                            }
+                        },
+                        "required": ["Card"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": { "Voucher": { "type": "string" } },
+                        "required": ["Voucher"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "Transfer": {
+                                "type": "object",
+                                "properties": {
+                                    "iban": { "type": "string" },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["new_order", "shipped"]
+                                    }
+                                },
+                                "required": ["iban", "status"]
+                            }
+                        },
+                        "required": ["Transfer"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "Split": {
+                                "type": "array",
+                                "items": {},
+                                "minItems": 2,
+                                "maxItems": 2
+                            }
+                        },
+                        "required": ["Split"],
+                        "additionalProperties": false
+                    }
+                ]
+            })
+        );
+        assert_eq!(example, json!({ "Card": { "name": "" } }));
+    }
+
+    #[test]
+    fn it_tells_the_fields_of_one_variant_from_those_of_another() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Event {
+            Seen { from: IpAddr },
+            Counted { by: NonZeroU32 },
+        }
+
+        let (schema, example) = published::<Event>();
+
+        let fields = |index: usize, variant: &str| {
+            schema["oneOf"][index]["properties"][variant]["properties"].clone()
+        };
+        assert_eq!(fields(0, "Seen"), json!({ "from": { "type": "string" } }));
+        assert_eq!(fields(1, "Counted"), json!({ "by": { "type": "integer" } }));
+        // No variant takes a placeholder
+        assert!(example.is_none());
+    }
+
+    #[test]
+    fn it_describes_an_enum_that_contains_itself() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Filter {
+            Not(Box<Filter>),
+            All(Vec<Filter>),
+            Pair {
+                left: Box<Filter>,
+                right: Box<Filter>,
+            },
+            Equals(String),
+        }
+
+        let (schema, example) = published_with_example::<Filter>();
+
+        let filter = json!({ "title": "Filter" });
+        let variants = &schema["oneOf"];
+        assert_eq!(variants[0]["properties"]["Not"], filter);
+        assert_eq!(
+            variants[1]["properties"]["All"],
+            json!({ "type": "array", "items": filter })
+        );
+        assert_eq!(
+            variants[2]["properties"]["Pair"]["properties"]["left"],
+            filter
+        );
+        assert_eq!(variants[3]["properties"]["Equals"]["type"], "string");
+        assert_eq!(example, json!({ "Not": { "All": [] } }));
+    }
+
+    #[test]
+    fn it_reports_nothing_for_an_enum_no_value_of_which_exists() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Endless {
+            One(Box<Endless>),
+            Two { inner: Box<Endless> },
+        }
+
+        #[derive(Deserialize)]
+        enum Never {}
+
+        assert!(matches!(probe::<Never>(), Probed::Nothing));
+        assert!(matches!(probe::<Endless>(), Probed::Nothing));
+    }
+
+    #[test]
+    fn it_describes_what_does_not_name_its_shape_as_any_value() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        #[allow(dead_code)]
+        enum Tagged {
+            One,
+            Two { a: u32 },
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", content = "data")]
+        #[allow(dead_code)]
+        enum Adjacent {
+            One,
+            Two(u32),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        #[allow(dead_code)]
+        enum Untagged {
+            One(u32),
+            Two(String),
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Message {
+            id: u64,
+            tagged: Tagged,
+            adjacent: Option<Adjacent>,
+            untagged: Vec<Untagged>,
+            point: (f64, f64),
+            status: Status,
+        }
+
+        let (schema, example) = published::<Message>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "tagged": {},
+                    "adjacent": { "nullable": true },
+                    "untagged": { "type": "array", "items": {} },
+                    "point": {},
+                    "status": { "type": "string", "enum": ["new_order", "shipped"] }
+                },
+                "required": ["id", "tagged", "untagged", "point", "status"]
+            })
+        );
+        assert!(example.is_none());
+    }
+
+    #[test]
+    fn it_cuts_a_type_that_is_too_large_inside_another_one() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Ten<T> {
+            a: T,
+            b: T,
+            c: T,
+            d: T,
+            e: T,
+            f: T,
+            g: T,
+            h: T,
+            i: T,
+            j: T,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Report {
+            large: Ten<Ten<Ten<u32>>>,
+            small: Ten<Ten<u32>>,
+        }
+
+        let (schema, _) = published_with_example::<Report>();
+        assert_eq!(
+            schema["properties"]["large"],
+            json!({ "type": "object", "title": "Ten" })
+        );
+        let small = &schema["properties"]["small"]["properties"];
+        assert_eq!(small["j"]["properties"]["j"]["type"], "integer");
+
+        // Nothing is around it here
+        let (schema, _) = published_with_example::<Ten<Ten<Ten<u32>>>>();
+        assert_eq!(
+            schema["properties"]["j"]["properties"]["j"]["properties"]["j"]["type"],
+            "integer"
+        );
+    }
+
+    /// The places the probe says it describes as any value
+    fn any_values<T: DeserializeOwned>() -> Option<Vec<String>> {
+        match probe::<T>() {
+            Probed::Shape { any_values, .. } => any_values,
+            _ => panic!("schema should be produced"),
+        }
+    }
+
+    #[test]
+    fn it_names_the_places_it_describes_as_any_value() {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        #[allow(dead_code)]
+        enum Id {
+            Number(u64),
+            Name(String),
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Event {
+            Closed,
+            Renamed(Id),
+            Moved(u32, u32),
+            Merged { into: Option<Id> },
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Issue {
+            ids: Vec<Id>,
+            events: Vec<Event>,
+            parent: Option<Box<Issue>>,
+            payload: Value,
+        }
+
+        assert_eq!(
+            any_values::<Issue>().expect("places"),
+            [
+                "Issue.ids",
+                "Event::Renamed",
+                "Event::Moved",
+                "Event::Merged.into"
+            ]
+        );
+        // The type itself has no place to name
+        assert_eq!(any_values::<Vec<Id>>(), Some(Vec::new()));
+
+        // An untagged enum that takes `null` is not described either
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        #[allow(dead_code)]
+        enum Limit {
+            None,
+            Some(u32),
+        }
+        assert_eq!(any_values::<Limit>(), Some(Vec::new()));
+
+        // These name their shape, or do take any value
+        assert_eq!(any_values::<Status>(), None);
+        assert_eq!(any_values::<HashMap<String, Value>>(), None);
+        assert_eq!(any_values::<Value>(), None);
+    }
+
+    #[test]
+    fn it_describes_a_json_value_as_any_value() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Event {
+            payload: Value,
+        }
+
+        let (schema, example) = published_with_example::<Event>();
+
+        assert_eq!(schema["properties"]["payload"], json!({}));
+        assert_eq!(example, json!({ "payload": null }));
+    }
+
+    #[test]
+    fn it_reports_a_flattened_struct_variant() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Listing {
+            Empty,
+            Page {
+                #[serde(flatten)]
+                inner: Inner,
+                number: u32,
+            },
+        }
+
+        let Probed::ReadAsMap(found) = probe::<Listing>() else {
+            panic!("a struct variant read as a map should be reported");
+        };
+
+        assert_eq!(found.expecting, "struct variant Listing::Page");
+        assert!(!found.at_root);
     }
 
     #[test]
@@ -1271,9 +2920,7 @@ mod tests {
             optional_age: Option<()>,
         }
 
-        let mut probe = Probe::new();
-        let _ = Input::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<Input>().shape().expect("schema should be produced");
 
         let required = schema.required.expect("required list");
         assert!(required.contains(&"required_name".to_string()));
@@ -1288,9 +2935,9 @@ mod tests {
             value: i32,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1304,9 +2951,9 @@ mod tests {
             value: u32,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1320,9 +2967,9 @@ mod tests {
             value: f32,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("number"));
@@ -1336,9 +2983,9 @@ mod tests {
             value: i128,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1352,9 +2999,9 @@ mod tests {
             value: u128,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1368,9 +3015,9 @@ mod tests {
             value: i16,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1384,9 +3031,9 @@ mod tests {
             value: u16,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1400,9 +3047,9 @@ mod tests {
             value: i8,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
@@ -1416,12 +3063,49 @@ mod tests {
             value: u8,
         }
 
-        let mut probe = Probe::new();
-        let _ = NumericInput::deserialize(&mut probe);
-        let (schema, _) = probe.finish().shape().expect("schema should be produced");
+        let (schema, _) = probe::<NumericInput>()
+            .shape()
+            .expect("schema should be produced");
 
         let props = schema.properties.expect("properties");
         assert_eq!(props["value"].schema_type.as_deref(), Some("integer"));
+    }
+
+    #[test]
+    fn it_takes_null_beside_the_values_of_a_nullable_schema() {
+        let nullable = json!({ "type": "string", "enum": ["a", null], "nullable": true });
+
+        for schema in [
+            OpenApiSchema::string().with_enum(["a"]).nullable(),
+            OpenApiSchema::string().nullable().with_enum(["a"]),
+            OpenApiSchema::string()
+                .with_enum(["a"])
+                .nullable()
+                .nullable(),
+        ] {
+            assert_eq!(serde_json::to_value(schema).unwrap(), nullable);
+        }
+
+        let schema = OpenApiSchema::one_of([OpenApiSchema::integer(), OpenApiSchema::string()]);
+        assert_eq!(
+            serde_json::to_value(schema.nullable().nullable()).unwrap(),
+            json!({
+                "oneOf": [{ "type": "integer" }, { "type": "string" }, { "enum": [null] }],
+                "nullable": true
+            })
+        );
+    }
+
+    #[test]
+    fn it_collects_the_refs_of_alternatives() {
+        let mut refs = BTreeSet::new();
+        OpenApiSchema::one_of([
+            OpenApiSchema::reference("Card"),
+            OpenApiSchema::array(OpenApiSchema::reference("Transfer")),
+        ])
+        .collect_component_refs(&mut refs);
+
+        assert_eq!(refs, BTreeSet::from(["Card".into(), "Transfer".into()]));
     }
 
     #[test]
