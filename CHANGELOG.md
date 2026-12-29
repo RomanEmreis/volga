@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 # Unreleased
 
+## Changed
+* Files are sent in chunks of up to 16 KiB instead of 4 KiB: by the static file server, `file!`, `HttpBody::file` and `206` responses. Each chunk is a read on the blocking pool, so a large file takes a quarter of the reads. A client that stops reading a large file holds more memory for it.
+* The static file server looks a file up and opens it in two trips to the blocking pool instead of five.
+
 ## Fixed
 * The in-memory stores of the rate limiters release the keys that never come back. An entry was evicted only when its own key was checked again, so a limiter keyed by IP address, header or query parameter grew for as long as new values arrived. Now a check also drops every entry past the eviction period, at most once per period.
+* A file that grows while it is served no longer sends more bytes than its `Content-Length`: the static file server and `file!` with a `RangeRequest` stop at the length they announced. An HTTP/2 client reset such a stream with `PROTOCOL_ERROR`.
 
 # 0.17.0
 

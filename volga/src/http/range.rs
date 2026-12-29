@@ -29,6 +29,7 @@ use crate::{
     },
     http::{
         Method, StatusCode,
+        body::FILE_CHUNK_SIZE,
         endpoints::args::{FromRequestHead, RequestHead, sealed::PathAccess},
     },
 };
@@ -39,7 +40,7 @@ use hyper::header::{IF_RANGE, RANGE};
 use std::io::SeekFrom;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::{AsyncReadExt, AsyncSeekExt, Take},
 };
 use tokio_util::io::ReaderStream;
 
@@ -201,7 +202,7 @@ pub(crate) fn respond(head: HttpResponse, file: File, ranged: Ranged, len: u64) 
         Ranged::Unsatisfiable => return Err(range_not_satisfiable(len)),
         Ranged::Full => {
             parts.headers.insert(CONTENT_LENGTH, len.into());
-            HttpBody::file(file)
+            HttpBody::stream(read_up_to(file, len))
         }
         Ranged::Partial(range) => {
             parts.status = StatusCode::PARTIAL_CONTENT;
@@ -226,9 +227,16 @@ fn slice(
 ) -> impl TryStream<Ok = Bytes, Error = std::io::Error> + Send + 'static {
     stream::once(async move {
         file.seek(SeekFrom::Start(range.start)).await?;
-        Ok::<_, std::io::Error>(ReaderStream::new(file.take(range.len())))
+        Ok::<_, std::io::Error>(read_up_to(file, range.len()))
     })
     .try_flatten()
+}
+
+/// Reads at most `len` bytes of `file`, in chunks no larger than that
+#[inline]
+fn read_up_to(file: File, len: u64) -> ReaderStream<Take<File>> {
+    let chunk = len.min(FILE_CHUNK_SIZE as u64) as usize;
+    ReaderStream::with_capacity(file.take(len), chunk)
 }
 
 /// Answers with `file`, or the part of it `range` asks for, under the head built by the
@@ -392,6 +400,7 @@ fn position(digits: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
     use std::time::{Duration, UNIX_EPOCH};
 
     const LEN: u64 = 100;
@@ -428,6 +437,51 @@ mod tests {
             &response(etag),
             LEN,
         )
+    }
+
+    /// A file of `len` bytes, removed when the first of the two is dropped
+    async fn file_of(len: usize) -> (tempfile::NamedTempFile, File) {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), vec![b'a'; len]).unwrap();
+        let file = File::open(temp.path()).await.unwrap();
+        (temp, file)
+    }
+
+    #[tokio::test]
+    async fn it_sends_no_more_than_content_length_of_a_file_that_grew() {
+        // The length was read before the file grew past it
+        let (_temp, file) = file_of(LEN as usize + 50).await;
+
+        let response = respond(crate::ok!().unwrap(), file, Ranged::Full, LEN).unwrap();
+        let (parts, body) = response.into_parts();
+
+        assert_eq!(parts.headers[CONTENT_LENGTH], "100");
+        assert_eq!(body.collect().await.unwrap().to_bytes().len(), 100);
+    }
+
+    #[tokio::test]
+    async fn it_reads_up_to_the_length_in_large_chunks() {
+        const CHUNK: usize = FILE_CHUNK_SIZE;
+        let cases: [(usize, &[usize]); 4] = [
+            (0, &[]),
+            (1, &[1]),
+            (CHUNK, &[CHUNK]),
+            (CHUNK + 7, &[CHUNK, 7]),
+        ];
+
+        for (len, expected) in cases {
+            for longer in [0, CHUNK] {
+                let (_temp, file) = file_of(len + longer).await;
+
+                let sizes: Vec<_> = read_up_to(file, len as u64)
+                    .map_ok(|chunk| chunk.len())
+                    .try_collect()
+                    .await
+                    .unwrap();
+
+                assert_eq!(sizes, expected);
+            }
+        }
     }
 
     #[test]

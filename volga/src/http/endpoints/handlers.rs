@@ -1,6 +1,7 @@
 use crate::HttpResult;
 use crate::error::Error;
 use crate::http::{IntoResponse, endpoints::args::FromRequest};
+use crate::utils::join_blocking;
 use futures_util::future::BoxFuture;
 use std::{future::Future, sync::Arc};
 
@@ -189,17 +190,6 @@ impl<F> std::fmt::Debug for BlockingFn<F> {
     #[inline]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BlockingFn(..)")
-    }
-}
-
-/// Awaits a call running on the blocking pool, putting a panic back where it came from
-#[inline]
-async fn join_blocking<R>(handle: tokio::task::JoinHandle<R>) -> Result<R, Error> {
-    match handle.await {
-        Ok(response) => Ok(response),
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        // A blocking task is cancelled only when the runtime shuts down before it starts
-        Err(err) => Err(Error::server_error(err)),
     }
 }
 
@@ -409,7 +399,7 @@ define_generic_handler! { T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GenericHandler, MapErr, blocking, join_blocking, marker};
+    use super::{GenericHandler, MapErr, blocking, marker};
     use crate::error::Error;
     use crate::{HttpResult, status};
     use std::sync::Mutex;
@@ -483,15 +473,6 @@ mod tests {
 
         let panic = joined.unwrap_err().into_panic();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"boom"));
-    }
-
-    #[tokio::test]
-    async fn blocking_join_answers_a_cancelled_call_with_a_server_error() {
-        let handle = tokio::spawn(std::future::pending::<()>());
-        handle.abort();
-
-        let err = join_blocking(handle).await.unwrap_err();
-        assert!(err.is_server_error());
     }
 }
 

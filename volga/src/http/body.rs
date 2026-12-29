@@ -31,6 +31,13 @@ pub type UnsyncBoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, Error
 /// Represents a [`ByteStream`] of [`HttpBody`]
 pub type HttpBodyStream = ByteStream<BodyDataStream<HttpBody>>;
 
+/// How much of a file is read at once.
+///
+/// Each read of a file is a trip to the blocking pool, so a small chunk spends more on the
+/// trips than on the bytes. A large one costs memory: hyper queues up to 16 chunks of a
+/// response its client is slow to read.
+pub(crate) const FILE_CHUNK_SIZE: usize = 16 * 1024;
+
 mod into_body;
 mod limited;
 
@@ -309,8 +316,7 @@ impl HttpBody {
     /// Creates a new [`HttpBody`] from [`File`] stream
     #[inline]
     pub fn file(content: File) -> HttpBody {
-        let reader_stream = ReaderStream::new(content);
-        Self::stream(reader_stream)
+        Self::stream(ReaderStream::with_capacity(content, FILE_CHUNK_SIZE))
     }
 
     /// Creates a new [`HttpBody`] from a `Stream<Item = Bytes>`.
@@ -347,6 +353,7 @@ impl HttpBody {
 
 #[cfg(test)]
 mod tests {
+    use super::FILE_CHUNK_SIZE;
     use crate::HttpBody;
     use http_body_util::BodyExt;
     use hyper::body::Body;
@@ -496,5 +503,30 @@ mod tests {
             String::from_utf8(collected.unwrap().to_bytes().into()).unwrap(),
             "Hello, World!"
         );
+    }
+
+    /// The sizes of the chunks `body` is read in
+    async fn chunk_sizes(mut body: HttpBody) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            sizes.push(frame.unwrap().into_data().unwrap().len());
+        }
+        sizes
+    }
+
+    async fn file_of(len: usize) -> (tempfile::NamedTempFile, tokio::fs::File) {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), vec![b'a'; len]).unwrap();
+        let file = tokio::fs::File::open(temp.path()).await.unwrap();
+        (temp, file)
+    }
+
+    #[tokio::test]
+    async fn it_reads_file_in_large_chunks() {
+        let (_temp, file) = file_of(FILE_CHUNK_SIZE * 2 + 7).await;
+
+        let sizes = chunk_sizes(HttpBody::file(file)).await;
+
+        assert_eq!(sizes, [FILE_CHUNK_SIZE, FILE_CHUNK_SIZE, 7]);
     }
 }
