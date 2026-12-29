@@ -40,6 +40,7 @@ pub use token_bucket::{InMemoryTokenBucketStore, TokenBucketRateLimiter};
 mod fixed_window;
 mod gcra;
 mod sliding_window;
+mod storage;
 mod store;
 mod token_bucket;
 
