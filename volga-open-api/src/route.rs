@@ -79,15 +79,20 @@ pub enum ConstraintTarget {
     },
 }
 
-/// A handler input an operation describes without its fields.
+/// A handler input an operation does not describe in full.
 ///
-/// Fields are inferred by driving the type's `Deserialize` impl and recording what it asks
-/// for. A struct with a `#[serde(flatten)]` field asks to be read as a map instead - so that
-/// the keys it does not name can be collected for the flattened member - and a map does not
-/// say which keys it takes, so none of the struct's fields can be inferred, the ones declared
-/// beside the flattened member included. Such a request body is described as an object
-/// without properties - or as any value, when the struct sits somewhere inside it - and such
-/// query parameters are not described at all.
+/// The shape of an input is inferred by driving the type's `Deserialize` impl and recording
+/// what it asks for, and some types do not ask for what they take:
+///
+/// - A struct with a `#[serde(flatten)]` field asks to be read as a map - so that the keys it
+///   does not name can be collected for the flattened member - and a map does not say which
+///   keys it takes. None of the struct's fields can be inferred, the ones declared beside the
+///   flattened member included. Such a request body is described as an object without
+///   properties - or as any value, when the struct sits somewhere inside it - and such query
+///   parameters are not described at all. See [`UndescribedInput::read_as_map`].
+/// - An enum with `#[serde(tag = "..")]` or `#[serde(untagged)]` asks for any value, and picks
+///   the variant by what it gets. It is described as any value, and so is a tuple; the fields
+///   beside it are described as usual. See [`UndescribedInput::any_values`].
 ///
 /// Describing the input by hand, with [`OpenApiRouteConfig::with_request_schema`] or
 /// [`OpenApiRouteConfig::with_query_schema`], takes it off
@@ -96,15 +101,22 @@ pub enum ConstraintTarget {
 pub struct UndescribedInput {
     kind: InputKind,
     type_name: &'static str,
-    read_as_map: Option<String>,
+    reason: Undescribed,
+}
+
+/// Why an input is not described in full
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Undescribed {
+    ReadAsMap(ReadAsMap),
+    AnyValues(Vec<String>),
 }
 
 impl UndescribedInput {
-    fn new<T>(kind: InputKind, found: ReadAsMap) -> Self {
+    fn new<T>(kind: InputKind, reason: Undescribed) -> Self {
         Self {
             kind,
             type_name: std::any::type_name::<T>(),
-            read_as_map: (!found.at_root).then_some(found.expecting),
+            reason,
         }
     }
 
@@ -121,7 +133,20 @@ impl UndescribedInput {
     /// Returns what serde expects of the struct it reads as a map, when that struct sits
     /// inside the type rather than being the type itself: `struct Name`, for a derived one
     pub fn read_as_map(&self) -> Option<&str> {
-        self.read_as_map.as_deref()
+        match &self.reason {
+            Undescribed::ReadAsMap(found) if !found.at_root => Some(&found.expecting),
+            _ => None,
+        }
+    }
+
+    /// Returns the places inside the type that are described as any value, for an input not
+    /// described in full because of them: `Order.payment` for a field of a struct,
+    /// `Payment::Card` for a variant of an enum. The list is empty when it is the type itself.
+    pub fn any_values(&self) -> Option<&[String]> {
+        match &self.reason {
+            Undescribed::AnyValues(places) => Some(places),
+            Undescribed::ReadAsMap(_) => None,
+        }
     }
 }
 
@@ -152,8 +177,8 @@ pub struct OpenApiRouteConfig {
 }
 
 impl OpenApiRouteConfig {
-    /// Returns the handler inputs this operation describes without their fields, because
-    /// they cannot be inferred - see [`UndescribedInput`].
+    /// Returns the handler inputs this operation does not describe in full, because what they
+    /// take cannot be inferred - see [`UndescribedInput`].
     pub fn undescribed_inputs(&self) -> &[UndescribedInput] {
         &self.undescribed
     }
@@ -612,9 +637,14 @@ impl OpenApiRouteConfig {
         content_type: &str,
     ) -> Self {
         match probe::<T>() {
-            Probed::Shape(schema, example) => {
+            Probed::Shape {
+                schema,
+                example,
+                any_values,
+            } => {
                 self.request_schema = Some(schema.with_title(type_display_name::<T>()));
                 self.request_example = example;
+                self.note_any_values::<T>(InputKind::RequestBody, any_values);
             }
             Probed::ReadAsMap(found) => {
                 // What is known is that a body is sent: an object, when the struct read as a
@@ -627,8 +657,10 @@ impl OpenApiRouteConfig {
                     OpenApiSchema::empty()
                 };
                 self.request_schema = Some(schema.with_title(type_display_name::<T>()));
-                self.undescribed
-                    .push(UndescribedInput::new::<T>(InputKind::RequestBody, found));
+                self.undescribed.push(UndescribedInput::new::<T>(
+                    InputKind::RequestBody,
+                    Undescribed::ReadAsMap(found),
+                ));
             }
             Probed::Nothing => {}
         }
@@ -694,13 +726,36 @@ impl OpenApiRouteConfig {
         }
     }
 
+    /// Keeps the places of an input that are described as any value, to be reported
+    fn note_any_values<T>(&mut self, kind: InputKind, places: Option<Vec<String>>) {
+        if let Some(places) = places {
+            self.undescribed.push(UndescribedInput::new::<T>(
+                kind,
+                Undescribed::AnyValues(places),
+            ));
+        }
+    }
+
     fn with_query_parameters_from_deserialize<T: DeserializeOwned>(mut self) -> Self {
         match probe::<T>() {
-            Probed::Shape(schema, _) => self.with_query_parameters(schema),
+            Probed::Shape {
+                mut schema,
+                any_values,
+                ..
+            } => {
+                // A query leaves a parameter out rather than send `null`
+                for property in schema.properties.iter_mut().flat_map(BTreeMap::values_mut) {
+                    if let Some(values) = property.enum_values.as_mut() {
+                        values.retain(|value| !value.is_null());
+                    }
+                }
+                self.note_any_values::<T>(InputKind::QueryParameters, any_values);
+                self.with_query_parameters(schema)
+            }
             Probed::ReadAsMap(found) => {
                 self.undescribed.push(UndescribedInput::new::<T>(
                     InputKind::QueryParameters,
-                    found,
+                    Undescribed::ReadAsMap(found),
                 ));
                 self
             }
@@ -721,11 +776,11 @@ impl OpenApiRouteConfig {
         self
     }
 
-    /// A struct read as a map is not reported here: the route template names every path
+    /// What cannot be inferred is not reported here: the route template names every path
     /// parameter whatever the extractor describes, and types them when it spells a type -
     /// `{id:integer}` - which is all a `Path<T>` gets as well
     fn with_named_path_parameters_from_deserialize<T: DeserializeOwned>(mut self) -> Self {
-        if let Probed::Shape(schema, _) = probe::<T>()
+        if let Probed::Shape { schema, .. } = probe::<T>()
             && let Some(properties) = schema.properties
         {
             for (name, property_schema) in properties {
