@@ -4,11 +4,12 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{
         DeserializeSeed, Error as DeError, Expected, IntoDeserializer, MapAccess, SeqAccess,
-        Visitor,
+        Visitor, value::SeqDeserializer,
     },
 };
 use serde_json::{Map, Number, Value, json};
 use std::{
+    any::type_name,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
@@ -566,10 +567,38 @@ pub(super) struct ReadAsMap {
     pub(super) at_root: bool,
 }
 
+/// A type the probe is inside of, known by the type of its visitor.
+///
+/// The name of the visitor's type stands for the type itself, since a visitor is not
+/// `'static` and has no `TypeId`. It spells the generic arguments, so `Page<Page<User>>` is
+/// two types. Two types sharing a name would have the inner one described as a repeated one:
+/// with less detail, not wrongly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Struct(&'static str),
+    /// An option or a sequence
+    Container(&'static str),
+}
+
+/// Learns the shape of a type by driving its `Deserialize` impl.
+///
+/// # Types that contain themselves
+///
+/// An option is probed as `Some` and a sequence with one element, to see what is inside, and
+/// for a type that contains itself that would never end. So the probe keeps the `path` it is
+/// on, and a struct already on it is not described again: it is published as an object with
+/// its name for a title. A value of it is still needed to complete the struct around it, so
+/// it is probed once more with its options and sequences empty, which ends the walk and
+/// makes the example a value the type accepts.
+///
+/// An option or a sequence repeats on its own only when no struct is in between, as in a
+/// transparent `struct Nested(Vec<Nested>)`. It is answered as empty then.
 pub(super) struct Probe {
     root: Option<(OpenApiSchema, Value)>,
-    /// How far below the probed type the probe is: its fields are one level down
-    depth: usize,
+    /// The types the probe is inside of, outermost first
+    path: Vec<Level>,
+    /// Where on the path the repeated struct is, while the probe is inside one
+    repeated_at: Option<usize>,
     /// The struct read as a map the probe stopped at, if it met one
     read_as_map: Option<ReadAsMap>,
 }
@@ -578,7 +607,8 @@ impl Probe {
     pub(super) fn new() -> Self {
         Self {
             root: None,
-            depth: 0,
+            path: Vec::new(),
+            repeated_at: None,
             read_as_map: None,
         }
     }
@@ -595,12 +625,43 @@ impl Probe {
         }
     }
 
-    /// Probes a value one level below the current one
-    fn descend<R>(&mut self, probe: impl FnOnce(&mut Self) -> R) -> R {
-        self.depth += 1;
+    /// Probes what is inside of `level`
+    fn enter<R>(&mut self, level: Level, probe: impl FnOnce(&mut Self) -> R) -> R {
+        self.path.push(level);
         let value = probe(self);
-        self.depth -= 1;
+        self.path.pop();
         value
+    }
+
+    /// Whether an option or a sequence is answered as empty: anywhere inside a repeated
+    /// struct, and where it repeats itself with no struct in between
+    fn leaves_empty(&self, container: Level) -> bool {
+        self.repeated_at.is_some()
+            || self
+                .path
+                .iter()
+                .rev()
+                .take_while(|level| matches!(level, Level::Container(_)))
+                .any(|level| *level == container)
+    }
+
+    /// Probes the fields of a struct, one after another
+    fn probe_fields<'de, V>(
+        &mut self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, ProbeError>
+    where
+        V: Visitor<'de>,
+    {
+        visitor.visit_map(StructProbeAccess {
+            fields,
+            idx: 0,
+            parent: self,
+            obj_schema: OpenApiSchema::object(),
+            example: Map::new(),
+            required: Vec::new(),
+        })
     }
 }
 
@@ -744,10 +805,17 @@ impl<'de> Deserializer<'de> for &mut Probe {
     where
         V: Visitor<'de>,
     {
+        let level = Level::Container(type_name::<V>());
+        if self.leaves_empty(level) {
+            let out = visitor.visit_none()?;
+            self.root = Some((OpenApiSchema::empty().nullable(), Value::Null));
+            return Ok(out);
+        }
+
         // The inner type is probed by this very `Probe`: forwarding it to `deserialize_any`
         // instead would answer every inner type with a unit, which a `String` (or any other
         // typed) visitor rejects - and one rejected field drops the whole schema.
-        let out = self.descend(|probe| visitor.visit_some(probe))?;
+        let out = self.enter(level, |probe| visitor.visit_some(probe))?;
 
         if let Some((schema, example)) = self.root.take() {
             self.root = Some((schema.nullable(), example));
@@ -762,9 +830,21 @@ impl<'de> Deserializer<'de> for &mut Probe {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(SeqProbeAccess {
-            probe: self,
-            yielded: false,
+        let level = Level::Container(type_name::<V>());
+        if self.leaves_empty(level) {
+            let out = visitor.visit_seq(SeqDeserializer::new(std::iter::empty::<()>()))?;
+            self.root = Some((
+                OpenApiSchema::array(OpenApiSchema::empty()),
+                Value::Array(Vec::new()),
+            ));
+            return Ok(out);
+        }
+
+        self.enter(level, |probe| {
+            visitor.visit_seq(SeqProbeAccess {
+                probe,
+                yielded: false,
+            })
         })
     }
 
@@ -787,23 +867,36 @@ impl<'de> Deserializer<'de> for &mut Probe {
 
     fn deserialize_struct<V>(
         self,
-        _name: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        let access = StructProbeAccess {
-            fields,
-            idx: 0,
-            parent: self,
-            obj_schema: OpenApiSchema::object(),
-            example: Map::new(),
-            required: Vec::new(),
-        };
+        let level = Level::Struct(type_name::<V>());
+        let within = &self.path[self.repeated_at.unwrap_or_default()..];
 
-        visitor.visit_map(access)
+        if !within.contains(&level) {
+            return self.enter(level, |probe| probe.probe_fields(fields, visitor));
+        }
+
+        // With its options and sequences empty, a struct meets itself again only when it
+        // holds itself outright, and then no value of it exists
+        if self.repeated_at.is_some() {
+            return Err(ProbeError("a struct that always contains itself".into()));
+        }
+
+        self.repeated_at = Some(self.path.len());
+        let out = self.enter(level, |probe| probe.probe_fields(fields, visitor));
+        self.repeated_at = None;
+        let out = out?;
+
+        self.root = self
+            .root
+            .take()
+            .map(|(_, example)| (OpenApiSchema::object().with_title(name), example));
+        Ok(out)
     }
 
     fn deserialize_enum<V>(
@@ -854,7 +947,7 @@ impl<'de, 'a> SeqAccess<'de> for SeqProbeAccess<'a> {
         }
 
         self.yielded = true;
-        let v = self.probe.descend(|probe| seed.deserialize(probe))?;
+        let v = seed.deserialize(&mut *self.probe)?;
         Ok(Some(v))
     }
 }
@@ -896,7 +989,7 @@ impl<'de, 'a> MapAccess<'de> for StructProbeAccess<'a> {
         let field = self.fields[self.idx];
         self.idx += 1;
 
-        let v = self.parent.descend(|probe| seed.deserialize(probe))?;
+        let v = seed.deserialize(&mut *self.parent)?;
 
         if let Some((field_schema, field_example)) = self.parent.root.take() {
             let is_required = field_schema.nullable != Some(true) && field_example != Value::Null;
@@ -957,7 +1050,7 @@ impl<'de, 'a> MapAccess<'de> for MapProbeAccess<'a> {
 
         self.probe.read_as_map.get_or_insert(ReadAsMap {
             expecting,
-            at_root: self.probe.depth == 0,
+            at_root: self.probe.path.is_empty(),
         });
 
         // The struct cannot be completed without its fields, and neither can anything it
@@ -1180,6 +1273,257 @@ mod tests {
         }
 
         assert!(matches!(probe::<Kind>(), Probed::Nothing));
+    }
+
+    /// Renders what the probe found the way it is published
+    fn published<T: serde::de::DeserializeOwned>() -> (Value, Value) {
+        let (schema, example) = probe::<T>().shape().expect("schema should be produced");
+        (serde_json::to_value(schema).unwrap(), example)
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Category {
+        name: String,
+        children: Vec<Category>,
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_in_a_sequence() {
+        let (schema, example) = published::<Category>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "children": {
+                        "type": "array",
+                        "items": { "type": "object", "title": "Category" }
+                    }
+                },
+                "required": ["name", "children"]
+            })
+        );
+        // Complete at every level, so that the server accepts it
+        assert_eq!(
+            example,
+            json!({ "name": "", "children": [{ "name": "", "children": [] }] })
+        );
+        assert!(serde_json::from_value::<Category>(example).is_ok());
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_in_an_option() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Comment {
+            text: String,
+            reply_to: Option<Box<Comment>>,
+        }
+
+        let (schema, example) = published::<Comment>();
+
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "reply_to": { "type": "object", "title": "Comment", "nullable": true }
+                },
+                "required": ["text"]
+            })
+        );
+        assert_eq!(
+            example,
+            json!({ "text": "", "reply_to": { "text": "", "reply_to": null } })
+        );
+        assert!(serde_json::from_value::<Comment>(example).is_ok());
+    }
+
+    #[test]
+    fn it_describes_structs_that_repeat_through_one_another() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Folder {
+            files: Vec<File>,
+            owner: Inner,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct File {
+            size: u64,
+            folder: Option<Box<Folder>>,
+        }
+
+        let (schema, example) = published::<Folder>();
+
+        let file = &schema["properties"]["files"]["items"];
+        assert_eq!(file["properties"]["size"]["type"], "integer");
+        assert_eq!(
+            file["properties"]["folder"],
+            json!({ "type": "object", "title": "Folder", "nullable": true })
+        );
+        // What comes after the repeated struct is described as usual
+        assert_eq!(
+            schema["properties"]["owner"]["properties"]["name"]["type"],
+            "string"
+        );
+        assert!(serde_json::from_value::<Folder>(example).is_ok());
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_in_several_fields() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Tree {
+            left: Option<Box<Tree>>,
+            right: Option<Box<Tree>>,
+            value: u32,
+        }
+
+        let (schema, example) = published::<Tree>();
+
+        let repeated = json!({ "type": "object", "title": "Tree", "nullable": true });
+        assert_eq!(schema["properties"]["left"], repeated);
+        assert_eq!(schema["properties"]["right"], repeated);
+        assert_eq!(schema["properties"]["value"]["type"], "integer");
+        assert!(serde_json::from_value::<Tree>(example).is_ok());
+    }
+
+    #[test]
+    fn it_describes_a_struct_that_repeats_below_the_probed_type() {
+        let (schema, _) = published::<Vec<Category>>();
+
+        let children = &schema["items"]["properties"]["children"];
+        assert_eq!(
+            children["items"],
+            json!({ "type": "object", "title": "Category" })
+        );
+    }
+
+    #[test]
+    fn it_describes_a_type_that_repeats_without_a_struct() {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        #[allow(dead_code)]
+        struct Nested(Vec<Nested>);
+
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        #[allow(dead_code)]
+        struct Chain(Option<Box<Chain>>);
+
+        let (schema, example) = published::<Nested>();
+        assert_eq!(
+            schema,
+            json!({ "type": "array", "items": { "type": "array", "items": {} } })
+        );
+        assert_eq!(example, json!([[]]));
+
+        let (schema, example) = published::<Chain>();
+        assert_eq!(schema, json!({ "nullable": true }));
+        assert_eq!(example, Value::Null);
+    }
+
+    #[test]
+    fn it_reports_nothing_for_a_struct_no_value_of_which_exists() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Endless {
+            inner: Box<Endless>,
+        }
+
+        assert!(matches!(probe::<Endless>(), Probed::Nothing));
+    }
+
+    #[test]
+    fn it_reports_nothing_when_a_repeated_struct_refuses_an_empty_sequence() {
+        fn non_empty<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<u32>, D::Error> {
+            struct NonEmpty;
+
+            impl<'de> Visitor<'de> for NonEmpty {
+                type Value = Vec<u32>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a sequence that is not empty")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u32>, A::Error> {
+                    let first = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                    let mut out = vec![first];
+                    while let Some(next) = seq.next_element()? {
+                        out.push(next);
+                    }
+                    Ok(out)
+                }
+            }
+
+            de.deserialize_seq(NonEmpty)
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Node {
+            children: Vec<Node>,
+            #[serde(deserialize_with = "non_empty")]
+            weights: Vec<u32>,
+        }
+
+        // Not the shape of `weights`, which is as far as the probe got
+        assert!(matches!(probe::<Node>(), Probed::Nothing));
+    }
+
+    #[test]
+    fn it_reports_a_struct_read_as_a_map_inside_one_that_repeats() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Page {
+            children: Vec<Page>,
+            flat: Flat,
+        }
+
+        let Probed::ReadAsMap(found) = probe::<Page>() else {
+            panic!("a struct read as a map should be reported");
+        };
+
+        assert_eq!(found.expecting, "struct Flat");
+        assert!(!found.at_root);
+    }
+
+    #[test]
+    fn it_describes_in_full_a_type_used_more_than_once() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Page<T> {
+            items: Vec<T>,
+            first: Option<T>,
+        }
+
+        // One generic struct inside another instance of itself, and the same struct in two
+        // fields: nothing here contains itself
+        let (schema, _) = published::<Page<Page<Inner>>>();
+
+        let inner = json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"]
+        });
+        for page in [
+            &schema["properties"]["items"]["items"],
+            &schema["properties"]["first"],
+        ] {
+            assert_eq!(page["properties"]["items"]["items"], inner);
+            assert_eq!(
+                page["properties"]["first"]["properties"],
+                inner["properties"]
+            );
+        }
     }
 
     #[test]

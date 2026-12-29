@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Fixed
 * The in-memory stores of the rate limiters release the keys that never come back. An entry was evicted only when its own key was checked again, so a limiter keyed by IP address, header or query parameter grew for as long as new values arrived. Now a check also drops every entry past the eviction period, at most once per period.
+* With the `openapi` feature, mapping a route whose body or query type contains itself, such as `struct Category { children: Vec<Category> }` or one with an `Option<Box<Self>>`, no longer overflows the stack. The process was aborted at startup, whether OpenAPI was configured or not. The type is described down to the level where it repeats, which is published as an object without properties, with the name of the struct for a title. (#360)
 
 # 0.17.0
 
