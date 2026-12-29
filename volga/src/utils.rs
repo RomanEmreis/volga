@@ -1,6 +1,19 @@
 //! Utilities and reusable helpers
 
+use crate::error::Error;
+
 pub mod str;
+
+/// Awaits a call running on the blocking pool, putting a panic back where it came from
+#[inline]
+pub(crate) async fn join_blocking<R>(handle: tokio::task::JoinHandle<R>) -> Result<R, Error> {
+    match handle.await {
+        Ok(response) => Ok(response),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        // A blocking task is cancelled only when the runtime shuts down before it starts
+        Err(err) => Err(Error::server_error(err)),
+    }
+}
 
 #[cfg(any(feature = "openapi", feature = "static-files"))]
 /// Encodes bytes as lowercase hexadecimal.
@@ -14,6 +27,20 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::join_blocking;
+
+    #[tokio::test]
+    async fn blocking_join_answers_a_cancelled_call_with_a_server_error() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+
+        let err = join_blocking(handle).await.unwrap_err();
+        assert!(err.is_server_error());
+    }
 }
 
 #[cfg(test)]
