@@ -2,7 +2,8 @@
 
 These documents are for people working on volga itself: how we work, and why the code is the way
 it is. To use volga, start with the [tutorial](https://romanemreis.github.io/volga-docs/), the
-[API docs](https://docs.rs/volga/latest/volga/) and the [examples](../examples).
+[API docs](https://docs.rs/volga/latest/volga/) and the [examples](../examples). The exception is
+[OpenAPI](#openapi), which is for people using it.
 
 ## Contributing
 
@@ -22,3 +23,13 @@ it is. To use volga, start with the [tutorial](https://romanemreis.github.io/vol
   [errors](design/errors.md), [extraction](design/extraction.md),
   [middleware](design/middleware.md), [routing](design/routing.md),
   [dependency injection](design/di.md), [hot path](design/hot-path.md).
+
+## OpenAPI
+
+What the [README of `volga-open-api`](../volga-open-api/README.md) leaves out:
+
+- [Schemas](openapi/schemas.md): what is inferred from a type, what cannot be, and how to describe
+  that by hand.
+- [Paths](openapi/paths.md): path parameters, and routes that name one position differently.
+- [The UI and the spec endpoints](openapi/ui.md): Swagger UI and Scalar, serving their files
+  yourself, caching, security.
