@@ -15,7 +15,7 @@ use std::sync::Arc;
 use {
     super::endpoints::route::Layer,
     crate::headers::{ACCESS_CONTROL_REQUEST_METHOD, HeaderMap, ORIGIN},
-    crate::http::cors::CorsOverride,
+    crate::http::cors::{CorsCoverage, CorsOverride},
     crate::middleware::MiddlewareFn,
 };
 
@@ -118,7 +118,7 @@ impl Endpoints {
         &self,
         method: &Method,
         uri: &Uri,
-        #[cfg(feature = "middleware")] cors_enabled: bool,
+        #[cfg(feature = "middleware")] cors: CorsCoverage,
         #[cfg(feature = "middleware")] headers: &HeaderMap,
     ) -> FindResult {
         let route_params = match self.routes.find(uri.path()) {
@@ -150,33 +150,30 @@ impl Endpoints {
             ));
         };
 
+        // A CORS preflight - an OPTIONS request with `Origin` and
+        // `Access-Control-Request-Method` - finds the endpoint of the method it asks about, and
+        // the CORS middleware answers it by the policy of that endpoint. With no policy there
+        // the middleware lets the request through, and it would reach the handler of a method
+        // it did not use. So it is routed like any other OPTIONS request - `405` unless OPTIONS
+        // is mapped here - and the policy of the OPTIONS endpoint does not answer for the other
         #[cfg(feature = "middleware")]
-        if cors_enabled && method == Method::OPTIONS {
-            // A CORS preflight - an OPTIONS request with `Origin` and
-            // `Access-Control-Request-Method` - is answered by the endpoint of the method it
-            // asks about
-            let origin_present = headers.contains_key(ORIGIN);
-            let acrm = headers
-                .get(ACCESS_CONTROL_REQUEST_METHOD)
-                .and_then(|v| Method::from_bytes(v.as_bytes()).ok());
-
-            if origin_present && let Some(target_method) = acrm {
-                return endpoint_for(handlers, &target_method).map_or_else(
-                    || FindResult::MethodNotFound(route_params.route.allowed_methods()),
-                    |handler| {
-                        FindResult::Ok(Endpoint::new(
-                            handler.pipeline.clone(),
-                            labelled(route_params.params, handler.own_params()),
-                            handler.body_limit(),
-                            #[cfg(feature = "middleware")]
-                            handler.cors.clone().unwrap_or_default(),
-                        ))
-                    },
-                );
+        let preflight = match cors {
+            CorsCoverage::Off => None,
+            _ => preflight_method(method, headers),
+        };
+        #[cfg(feature = "middleware")]
+        let (method, without_policy) = match &preflight {
+            None => (method, false),
+            Some(target) => {
+                let bound = endpoint_for(handlers, target).and_then(|h| h.cors.as_ref());
+                if cors.includes(bound) {
+                    (target, false)
+                } else {
+                    (method, true)
+                }
             }
-        }
+        };
 
-        // Any other OPTIONS request is routed as it is: `405` unless OPTIONS is mapped here
         endpoint_for(handlers, method).map_or_else(
             || FindResult::MethodNotFound(route_params.route.allowed_methods()),
             |handler| {
@@ -185,7 +182,11 @@ impl Endpoints {
                     labelled(route_params.params, handler.own_params()),
                     handler.body_limit(),
                     #[cfg(feature = "middleware")]
-                    handler.cors.clone().unwrap_or_default(),
+                    if without_policy {
+                        CorsOverride::Disabled
+                    } else {
+                        handler.cors.clone().unwrap_or_default()
+                    },
                 ))
             },
         )
@@ -412,6 +413,18 @@ fn labelled(mut params: PathArgs, names: Option<&[Arc<str>]>) -> PathArgs {
     params
 }
 
+/// The method a CORS preflight asks about, `None` for any other request
+#[inline]
+#[cfg(feature = "middleware")]
+fn preflight_method(method: &Method, headers: &HeaderMap) -> Option<Method> {
+    if method != Method::OPTIONS || !headers.contains_key(ORIGIN) {
+        return None;
+    }
+
+    let target = headers.get(ACCESS_CONTROL_REQUEST_METHOD)?;
+    Method::from_bytes(target.as_bytes()).ok()
+}
+
 /// Picks the endpoint that answers `method`
 ///
 /// A `GET` route answers a `HEAD` request that has no route of its own: `HEAD` is `GET`
@@ -436,9 +449,9 @@ fn endpoint_for<'route>(
 #[cfg(test)]
 mod tests {
     use super::{Endpoints, FindResult, RequestBodyLimit, handlers::Func};
-    #[cfg(feature = "middleware")]
-    use crate::headers::HeaderMap;
     use crate::ok;
+    #[cfg(feature = "middleware")]
+    use crate::{headers::HeaderMap, http::cors::CorsCoverage};
     use hyper::{Method, Request};
 
     #[test]
@@ -456,7 +469,7 @@ mod tests {
             request.method(),
             request.uri(),
             #[cfg(feature = "middleware")]
-            false,
+            CorsCoverage::Off,
             #[cfg(feature = "middleware")]
             &HeaderMap::new(),
         );
@@ -482,7 +495,7 @@ mod tests {
             request.method(),
             request.uri(),
             #[cfg(feature = "middleware")]
-            false,
+            CorsCoverage::Off,
             #[cfg(feature = "middleware")]
             &HeaderMap::new(),
         );
@@ -508,7 +521,7 @@ mod tests {
             request.method(),
             request.uri(),
             #[cfg(feature = "middleware")]
-            false,
+            CorsCoverage::Off,
             #[cfg(feature = "middleware")]
             &HeaderMap::new(),
         );
@@ -555,7 +568,7 @@ mod tests {
                 request.method(),
                 request.uri(),
                 #[cfg(feature = "middleware")]
-                false,
+                CorsCoverage::Off,
                 #[cfg(feature = "middleware")]
                 &HeaderMap::new(),
             );
@@ -584,7 +597,7 @@ mod tests {
             request.method(),
             request.uri(),
             #[cfg(feature = "middleware")]
-            false,
+            CorsCoverage::Off,
             #[cfg(feature = "middleware")]
             &HeaderMap::new(),
         )
@@ -720,7 +733,7 @@ mod tests {
         let request = Request::options("https://example.com/api/nope")
             .body(())
             .unwrap();
-        let found = endpoints.find(request.method(), request.uri(), true, &headers);
+        let found = endpoints.find(request.method(), request.uri(), CorsCoverage::All, &headers);
 
         assert!(matches!(found, FindResult::Fallback(_)));
     }

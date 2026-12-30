@@ -29,6 +29,10 @@ mod local_streams;
 ))]
 mod preface;
 
+// The HTTPS redirection serves its connections itself
+#[cfg(all(feature = "tls", feature = "http2"))]
+pub(super) use preface::PrefaceDeadline;
+
 /// A connection to serve: a Tokio stream before [`Server::serve`], and the hyper I/O over it
 /// that `serve_core` hands to hyper
 pub(super) struct Server<I> {
@@ -42,7 +46,7 @@ pub(super) struct Server<I> {
 /// routine - every HTTP/1 keep-alive connection left idle that long ends that way - so it is
 /// logged at `debug` rather than `error`.
 #[cfg(feature = "tracing")]
-fn log_connection_error(err: &(dyn std::error::Error + 'static)) {
+pub(super) fn log_connection_error(err: &(dyn std::error::Error + 'static)) {
     if is_timeout(err) {
         tracing::debug!("connection closed: {err:#}");
     } else {

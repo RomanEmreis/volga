@@ -1,6 +1,10 @@
 #![allow(missing_docs)]
 #![cfg(all(feature = "test", feature = "middleware"))]
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use volga::headers::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_REQUEST_METHOD, ORIGIN, VARY,
@@ -387,6 +391,120 @@ async fn it_prefers_route_cors_policy_over_the_route_group() {
         "http://127.0.0.1"
     );
     assert!(response.headers().get(&VARY).is_none());
+
+    server.shutdown().await;
+}
+
+/// Sends a CORS preflight asking about `method`
+async fn preflight(server: &TestServer, method: &str) -> reqwest::Response {
+    server
+        .client()
+        .request(Method::OPTIONS, server.url("/test"))
+        .header(ORIGIN, "http://127.0.0.1")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, method)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// The preflight used to be routed to the `DELETE` handler, and ran it
+#[tokio::test]
+async fn it_does_not_run_the_handler_a_preflight_asks_about() {
+    let deleted = Arc::new(AtomicBool::new(false));
+
+    let in_handler = deleted.clone();
+    let without_policy = deleted.clone();
+    let servers = [
+        // CORS is turned off for the route
+        TestServer::builder()
+            .configure(|app| app.with_cors(|cors| cors.with_any_origin().with_any_method()))
+            .setup(move |app| {
+                app.use_cors();
+                app.map_delete("/test", move || {
+                    let deleted = in_handler.clone();
+                    async move { deleted.store(true, Ordering::SeqCst) }
+                })
+                .disable_cors();
+            })
+            .build()
+            .await,
+        // There is no default policy, and the route names none
+        TestServer::builder()
+            .configure(|app| app.with_cors(|cors| cors.with_name("policy").with_any_origin()))
+            .setup(move |app| {
+                app.use_cors();
+                app.map_delete("/test", move || {
+                    let deleted = without_policy.clone();
+                    async move { deleted.store(true, Ordering::SeqCst) }
+                });
+            })
+            .build()
+            .await,
+    ];
+
+    for server in servers {
+        let response = preflight(&server, "DELETE").await;
+
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(!deleted.load(Ordering::SeqCst), "the handler has run");
+
+        server.shutdown().await;
+    }
+}
+
+/// An application that turns CORS off for a route can answer its preflights itself, and the
+/// policy of its `OPTIONS` route does not answer them instead
+#[tokio::test]
+async fn it_routes_a_preflight_without_a_policy_to_the_options_handler() {
+    let server = TestServer::builder()
+        .configure(|app| app.with_cors(|cors| cors.with_any_origin().with_any_method()))
+        .setup(|app| {
+            app.use_cors();
+            app.map_delete("/test", || async { "deleted" })
+                .disable_cors();
+            app.map_put("/test", || async { "replaced" });
+            app.map_options("/test", || async { "by hand" });
+        })
+        .build()
+        .await;
+
+    let response = preflight(&server, "DELETE").await;
+    assert!(
+        response
+            .headers()
+            .get(&ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    assert_eq!(response.text().await.unwrap(), "by hand");
+
+    // The policy still applies to the other method of the route
+    let response = preflight(&server, "PUT").await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        response
+            .headers()
+            .get(&ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "*"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn it_answers_a_preflight_about_a_method_that_is_not_mapped_with_405() {
+    let server = TestServer::builder()
+        .configure(|app| app.with_cors(|cors| cors.with_any_origin().with_any_method()))
+        .setup(|app| {
+            app.use_cors();
+            app.map_put("/test", || async {});
+        })
+        .build()
+        .await;
+
+    let response = preflight(&server, "DELETE").await;
+
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     server.shutdown().await;
 }

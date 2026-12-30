@@ -47,7 +47,7 @@ pub fn fuzz_router_match(method: Method, path: &str, host: Option<&str>) {
             &method,
             &uri,
             #[cfg(feature = "middleware")]
-            false,
+            crate::http::cors::CorsCoverage::Off,
             #[cfg(feature = "middleware")]
             &crate::headers::HeaderMap::new(),
         );

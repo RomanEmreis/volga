@@ -487,3 +487,64 @@ async fn it_overrides_default_head_map() {
 
     server.shutdown().await;
 }
+
+/// Every method without a constant in `http::Method` was taken for the same one: the second
+/// route replaced the first, and either answered any other such method
+#[tokio::test]
+async fn it_tells_methods_outside_the_standard_ones_apart() {
+    let server = TestServer::spawn(|app| {
+        app.map("PURGE", "/test", || async { "purge" });
+        app.map("LOCK", "/test", || async { "lock" });
+        app.map_query("/test", || async { "query" });
+        app.map_get("/test", || async { "get" });
+    })
+    .await;
+
+    let send = |method: &'static str| {
+        let request = server.client().request(
+            Method::from_bytes(method.as_bytes()).unwrap(),
+            server.url("/test"),
+        );
+        async move { request.send().await.unwrap() }
+    };
+
+    for (method, expected) in [
+        ("PURGE", "purge"),
+        ("LOCK", "lock"),
+        ("QUERY", "query"),
+        ("GET", "get"),
+    ] {
+        assert_eq!(send(method).await.text().await.unwrap(), expected);
+    }
+
+    let response = send("UNLOCK").await;
+    assert_eq!(response.status(), 405);
+    let allow = response.headers()["allow"].to_str().unwrap();
+    for method in ["PURGE", "LOCK", "QUERY", "GET"] {
+        assert!(allow.split(',').any(|m| m == method), "{allow}");
+    }
+
+    server.shutdown().await;
+}
+
+/// The middleware of one route does not go away because another is mapped
+#[tokio::test]
+#[cfg(feature = "middleware")]
+async fn it_keeps_the_middleware_of_a_route_with_another_non_standard_method() {
+    let server = TestServer::spawn(|app| {
+        app.map("PURGE", "/test", || async { "purge" })
+            .filter(|| async { false });
+        app.map("LOCK", "/test", || async { "lock" });
+    })
+    .await;
+
+    let response = server
+        .client()
+        .request(Method::from_bytes(b"PURGE").unwrap(), server.url("/test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+
+    server.shutdown().await;
+}

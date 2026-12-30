@@ -192,7 +192,7 @@ impl RateLimitKeyExt for RateLimitKeySource {
 /// The IP address is resolved as follows:
 /// - If `App::with_trusted_proxies(...)` is configured and the direct peer
 ///   is a trusted proxy, the first untrusted hop in `Forwarded` (RFC 7239)
-///   or `X-Forwarded-For` is used.
+///   or `X-Forwarded-For` is used, or the peer if a hop before it cannot be read.
 /// - Otherwise, the peer socket address is used.
 ///
 /// Forwarded headers are **never** trusted from untrusted peers to prevent

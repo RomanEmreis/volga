@@ -3,7 +3,7 @@
 use crate::{
     App, ClientIp, HttpRequest, HttpResult,
     error::{Error, IntoError},
-    headers::{FORWARDED, X_FORWARDED_FOR},
+    headers::{FORWARDED, HeaderMap, HeaderName, X_FORWARDED_FOR},
     http::StatusCode,
     middleware::{HttpContext, Middleware, NextFn},
     routing::{Route, RouteGroup},
@@ -13,7 +13,7 @@ use std::fmt::{self, Debug};
 use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use twox_hash::XxHash64;
 
@@ -40,7 +40,6 @@ mod token_bucket;
 const MAX_FORWARDED_IPS: usize = 16;
 const MAX_FORWARDED_HEADER_LEN: usize = 2 * 1024;
 const DEFAULT_POLICIES_COUNT: usize = 4;
-const DEFAULT_IPS_COUNT: usize = 4;
 const RATE_LIMIT_ERROR_MSG: &str = "Rate limit exceeded. Try again later.";
 
 /// A tuple representing a named policy entry: `(policy_name, limiter)`.
@@ -448,6 +447,17 @@ impl App {
     /// returns the first hop whose address is **not** in this list. Headers are
     /// only consulted if the direct peer is itself a trusted proxy - forwarded
     /// values from untrusted peers are discarded.
+    ///
+    /// The chain is read over all the lines of the header, since a proxy may add a
+    /// line of its own rather than append to the one it received. An address may
+    /// carry a port: `192.0.2.1:80` or `[2001:db8::1]:80`. A hop with no address
+    /// to read, such as `unknown`, ends the walk, and the direct peer is used: what
+    /// comes before it may have been written by the client.
+    ///
+    /// If the nearest hop of `Forwarded` has a `for`, that header is the one read,
+    /// and otherwise `X-Forwarded-For`. A proxy that writes only one of the two
+    /// has to remove the other from the requests it receives, or a client can name
+    /// any address in it.
     ///
     /// # When to set
     ///
@@ -1297,6 +1307,12 @@ fn stable_hash<T: Hash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
+/// The address of the client: the first hop that is not a trusted proxy, going from the peer
+/// back to whoever sent the request first.
+///
+/// Every hop is named by the one after it, so an address can be relied on only while all the
+/// hops after it are trusted. The walk therefore ends at the first hop it cannot read, and the
+/// peer stands for the client then: what is further back may be the client's own words.
 fn extract_client_ip(req: &HttpRequest, remote_addr: SocketAddr) -> IpAddr {
     let peer = remote_addr.ip();
 
@@ -1309,106 +1325,85 @@ fn extract_client_ip(req: &HttpRequest, remote_addr: SocketAddr) -> IpAddr {
         return peer;
     }
 
-    let chain = forwarded_chain(req).or_else(|| x_forwarded_for_chain(req));
+    let headers = req.headers();
+    // `Forwarded` counts if the nearest proxy says there whom it forwards for: one that writes
+    // only `proto` or `host` there can still name the client in `X-Forwarded-For`
+    let names_client = hops(headers, FORWARDED)
+        .next()
+        .is_some_and(|hop| hop.is_none_or(|hop| forwarded_for(hop).is_some()));
 
-    let Some(mut chain) = chain else {
-        return peer;
-    };
-
-    if chain.last().copied() != Some(peer) {
-        chain.push(peer);
+    if names_client {
+        let hops = hops(headers, FORWARDED).map(|hop| parse_hop(forwarded_for(hop?)?));
+        first_untrusted(hops, trusted)
+    } else {
+        let hops = hops(headers, X_FORWARDED_FOR).map(|hop| parse_hop(hop?));
+        first_untrusted(hops, trusted)
     }
-
-    for ip in chain.iter() {
-        if !trusted.contains(ip) {
-            return *ip;
-        }
-    }
-
-    // all hops trusted - best guess: left-most (original) or peer
-    chain.last().copied().unwrap_or(peer)
+    .unwrap_or(peer)
 }
 
+/// The first of the `hops` that is not a trusted proxy, unless there is one before it that
+/// could not be read
 #[inline]
-fn forwarded_chain(req: &HttpRequest) -> Option<SmallVec<[IpAddr; DEFAULT_IPS_COUNT]>> {
-    let header = req.headers().get(FORWARDED)?.to_str().ok()?;
-    if header.len() > MAX_FORWARDED_HEADER_LEN {
-        return None;
-    }
-
-    let mut out = SmallVec::new();
-
-    for entry in header.rsplit(',').take(MAX_FORWARDED_IPS) {
-        // entry: for=...;proto=...;by=...
-        for part in entry.split(';') {
-            let part = part.trim();
-            let Some(v) = part.strip_prefix("for=") else {
-                continue;
-            };
-
-            let v = v.trim().trim_matches('"'); // remove quotes
-
-            // RFC allows: for=unknown or obfuscated identifiers; ignore those
-            if v.eq_ignore_ascii_case("unknown") || v.starts_with('_') {
-                continue;
-            }
-
-            // Handle bracketed IPv6, optionally with port: [v6] or [v6]:port
-            if let Some(rest) = v.strip_prefix('[') {
-                if let Some((inside, _port)) = rest.split_once(']') {
-                    // after is "" or ":port" (or garbage). We ignore port.
-                    if let Ok(ip) = inside.parse::<IpAddr>() {
-                        out.push(ip);
-                    }
-                }
-                continue;
-            }
-
-            // Remove port if present:
-            // - IPv4: 1.2.3.4:123
-            // - IPv6 might come as 2001:db8::1 (no port) OR [2001:db8::1]:123
-            // (brackets already handled above, so the port form should have been bracketed; but be defensive)
-            let ip_str = if let Some((host, _port)) = v.rsplit_once(':') {
-                // Heuristic: only treat as host:port if host parses as IpAddr
-                if host.parse::<IpAddr>().is_ok() {
-                    host
-                } else {
-                    v
-                }
-            } else {
-                v
-            };
-
-            if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                out.push(ip);
-            }
-        }
-    }
-
-    (!out.is_empty()).then_some(out)
+fn first_untrusted(
+    hops: impl Iterator<Item = Option<IpAddr>>,
+    trusted: &HashSet<IpAddr>,
+) -> Option<IpAddr> {
+    hops.take(MAX_FORWARDED_IPS)
+        .map_while(|hop| hop)
+        .find(|ip| !trusted.contains(ip))
 }
 
+/// The elements of a list header from the last one to the first, `None` for a line that cannot
+/// be read.
+///
+/// A proxy adds itself to the end of the line it has received, or in a line of its own after
+/// it, and the two mean the same (RFC 9110 Section 5.3). So all the lines are one list.
 #[inline]
-fn x_forwarded_for_chain(req: &HttpRequest) -> Option<SmallVec<[IpAddr; DEFAULT_IPS_COUNT]>> {
-    let header = req.headers().get(X_FORWARDED_FOR)?.to_str().ok()?;
-    if header.len() > MAX_FORWARDED_HEADER_LEN {
-        return None;
+fn hops(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = Option<&str>> {
+    headers.get_all(name).into_iter().rev().flat_map(|line| {
+        let line = line
+            .to_str()
+            .ok()
+            .filter(|line| line.len() <= MAX_FORWARDED_HEADER_LEN);
+
+        line.unwrap_or_default()
+            .rsplit(',')
+            .map(str::trim)
+            .filter(|hop| !hop.is_empty())
+            .map(Some)
+            .chain(line.is_none().then_some(None))
+    })
+}
+
+/// The `for` parameter of an element of `Forwarded`, whose names are case-insensitive
+/// (RFC 7239 Section 4)
+#[inline]
+fn forwarded_for(hop: &str) -> Option<&str> {
+    hop.split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("for"))
+        .map(|(_, node)| node.trim().trim_matches('"'))
+}
+
+/// Reads the address of a hop, with or without a port: `192.0.2.1`, `192.0.2.1:80`,
+/// `2001:db8::1`, `[2001:db8::1]` or `[2001:db8::1]:80`.
+///
+/// `None` for anything else, `unknown` and the obfuscated identifiers of RFC 7239 among it.
+#[inline]
+fn parse_hop(hop: &str) -> Option<IpAddr> {
+    if let Some(hop) = hop.strip_prefix('[') {
+        let (ip, port) = hop.split_once(']')?;
+        let ip = ip.parse::<Ipv6Addr>().ok()?;
+        return (port.is_empty() || port.starts_with(':')).then_some(IpAddr::V6(ip));
     }
 
-    let mut out = SmallVec::new();
-
-    for part in header.rsplit(',').take(MAX_FORWARDED_IPS) {
-        let s = part.trim();
-        if s.is_empty() {
-            continue;
-        }
-
-        if let Ok(ip) = s.parse::<IpAddr>() {
-            out.push(ip);
-        }
-    }
-
-    (!out.is_empty()).then_some(out)
+    // An IPv6 address without brackets has no port: its last group would be taken for one.
+    // `SocketAddr` does not parse the rest, since RFC 7239 lets a port be an identifier too
+    hop.parse().ok().or_else(|| {
+        let (ip, _port) = hop.rsplit_once(':')?;
+        ip.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+    })
 }
 
 #[cfg(test)]
@@ -1416,8 +1411,6 @@ mod tests {
     use super::*;
     use crate::HttpBody;
     use hyper::Request;
-    use hyper::http::HeaderName;
-    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1608,6 +1601,137 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
         assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    }
+
+    /// Reads the address of the client from the given header lines, behind the trusted proxies
+    /// `10.0.0.3`, which is the peer, and `10.0.0.2`
+    fn client_ip_from(lines: &[(&'static str, &str)]) -> IpAddr {
+        let peer = "10.0.0.3".parse().unwrap();
+        let mut req = create_request_with_specific_trusted_proxy_chain(
+            peer,
+            ["10.0.0.2".parse().unwrap(), peer],
+        );
+        for (name, value) in lines {
+            req.headers_mut()
+                .append(HeaderName::from_static(name), value.parse().unwrap());
+        }
+
+        extract_client_ip(&req, SocketAddr::new(peer, 8080))
+    }
+
+    #[test]
+    fn it_reads_the_line_a_proxy_has_added_before_the_ones_of_the_client() {
+        for (client, proxy) in [
+            (
+                ("x-forwarded-for", "6.6.6.6"),
+                ("x-forwarded-for", "192.0.2.1"),
+            ),
+            (("forwarded", "for=6.6.6.6"), ("forwarded", "for=192.0.2.1")),
+        ] {
+            assert_eq!(
+                client_ip_from(&[client, proxy]),
+                IpAddr::from([192, 0, 2, 1]),
+                "{proxy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn it_walks_past_a_trusted_proxy_into_the_line_before() {
+        let ip = client_ip_from(&[
+            ("x-forwarded-for", "6.6.6.6, 192.0.2.1"),
+            ("x-forwarded-for", "10.0.0.2"),
+        ]);
+
+        assert_eq!(ip, IpAddr::from([192, 0, 2, 1]));
+    }
+
+    #[test]
+    fn it_reads_an_address_with_or_without_a_port() {
+        for (hop, expected) in [
+            ("192.0.2.1", "192.0.2.1"),
+            ("192.0.2.1:4711", "192.0.2.1"),
+            ("2001:db8::1", "2001:db8::1"),
+            // The last group is not a port
+            ("2001:db8::1:4711", "2001:db8::1:4711"),
+            ("[2001:db8::1]", "2001:db8::1"),
+            ("[2001:db8::1]:4711", "2001:db8::1"),
+            // RFC 7239 Section 6.2 lets a port be obfuscated as well
+            ("192.0.2.1:_port", "192.0.2.1"),
+        ] {
+            let expected = expected.parse::<IpAddr>().unwrap();
+
+            assert_eq!(parse_hop(hop), Some(expected), "{hop}");
+            assert_eq!(client_ip_from(&[("x-forwarded-for", hop)]), expected);
+            assert_eq!(
+                client_ip_from(&[("forwarded", &format!("for=\"{hop}\""))]),
+                expected
+            );
+        }
+
+        for hop in ["", "unknown", "_hidden", "[2001:db8::1", "[::1]80", "a:80"] {
+            assert_eq!(parse_hop(hop), None, "{hop}");
+        }
+    }
+
+    #[test]
+    fn it_takes_the_peer_when_a_hop_cannot_be_read() {
+        let peer = IpAddr::from([10, 0, 0, 3]);
+        let huge = "192.0.2.1,".repeat(MAX_FORWARDED_HEADER_LEN);
+
+        for lines in [
+            &[("x-forwarded-for", "6.6.6.6, unknown")][..],
+            &[("x-forwarded-for", "6.6.6.6, unknown, 10.0.0.2")],
+            &[("forwarded", "for=6.6.6.6, for=unknown")],
+            &[("forwarded", "for=6.6.6.6, for=_hidden;proto=https")],
+            // Whom the second proxy has received the request from is not known
+            &[("forwarded", "for=6.6.6.6, proto=https, for=10.0.0.2")],
+            &[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", &huge)],
+            // The nearest proxy names no address in `Forwarded`, and does not vouch for
+            // the other header
+            &[("forwarded", "for=unknown"), ("x-forwarded-for", "6.6.6.6")],
+        ] {
+            assert_eq!(client_ip_from(lines), peer, "{:.80}", format!("{lines:?}"));
+        }
+    }
+
+    #[test]
+    fn it_takes_the_peer_when_a_line_is_not_text() {
+        let mut req = create_request_with_trusted_proxy();
+        let name = HeaderName::from_static("x-forwarded-for");
+        req.headers_mut()
+            .append(name.clone(), "6.6.6.6".parse().unwrap());
+        req.headers_mut().append(
+            name,
+            crate::headers::HeaderValue::from_bytes(b"192.0.2.1\xff").unwrap(),
+        );
+
+        let key = extract_partition_key_from_ip(&req).unwrap();
+        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+    }
+
+    #[test]
+    fn it_reads_the_names_of_forwarded_in_any_case() {
+        for hop in [
+            "For=192.0.2.1",
+            "FOR=\"192.0.2.1:80\";Proto=https",
+            "proto=https; For=192.0.2.1",
+        ] {
+            assert_eq!(
+                client_ip_from(&[("forwarded", hop)]),
+                IpAddr::from([192, 0, 2, 1]),
+                "{hop}"
+            );
+        }
+    }
+
+    #[test]
+    fn it_reads_xff_when_the_nearest_hop_of_forwarded_has_no_for() {
+        for forwarded in ["proto=https", "for=6.6.6.6, proto=https;host=example.com"] {
+            let ip = client_ip_from(&[("forwarded", forwarded), ("x-forwarded-for", "192.0.2.1")]);
+
+            assert_eq!(ip, IpAddr::from([192, 0, 2, 1]), "{forwarded}");
+        }
     }
 
     #[test]

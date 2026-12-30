@@ -102,10 +102,7 @@ impl App {
             );
         }
 
-        self.cors.is_enabled = true;
-
-        let default_cors = self.cors.get_default().cloned();
-
+        let default_cors = self.cors.enable();
         self.attach(Cors { default_cors });
         self
     }

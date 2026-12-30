@@ -2,7 +2,7 @@
 //!
 //! Middleware that compresses HTTP response body
 
-use std::{cmp::Ordering, collections::HashSet, str::FromStr};
+use std::{collections::HashSet, str::FromStr};
 
 #[cfg(feature = "compression-brotli")]
 use async_compression::tokio::bufread::BrotliEncoder;
@@ -195,8 +195,7 @@ fn negotiate(accept_encoding: &HeaderValue) -> Negotiated {
                 encodings_with_weights.push(quality);
             }
         }
-        encodings_with_weights
-            .sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(Ordering::Equal));
+        encodings_with_weights.sort_by(|a, b| b.value.total_cmp(&a.value));
     }
 
     if !encodings_with_weights.is_empty() && encodings_with_weights[0].item.is_any() {

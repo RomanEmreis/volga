@@ -44,7 +44,7 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// A stream that fails its reads with [`io::ErrorKind::TimedOut`] if the protocol is not known
 /// within the timeout it was created with. See the module documentation.
-pub(super) struct PrefaceDeadline<S> {
+pub(crate) struct PrefaceDeadline<S> {
     io: S,
     /// When the protocol has to be known by; `None` once it is, or with no timeout
     deadline: Option<Instant>,
@@ -65,7 +65,7 @@ impl<S> PrefaceDeadline<S> {
     /// Wraps `io`, with no deadline if `timeout` is `None`. With `tells`, it tells the protocol
     /// to the driver of the connection's local streams
     #[inline]
-    pub(super) fn new(io: S, timeout: Option<Duration>, tells: bool) -> Self {
+    pub(crate) fn new(io: S, timeout: Option<Duration>, tells: bool) -> Self {
         Self {
             io,
             deadline: timeout.map(|timeout| Instant::now() + timeout),

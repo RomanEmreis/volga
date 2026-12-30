@@ -146,7 +146,32 @@ pub(crate) struct CorsHeaders {
 pub(crate) struct CorsRegistry {
     default: Option<Arc<CorsHeaders>>,
     named: HashMap<Arc<str>, Arc<CorsHeaders>>,
-    pub(crate) is_enabled: bool,
+    pub(crate) coverage: CorsCoverage,
+}
+
+/// The endpoints that the CORS middleware has a policy for
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CorsCoverage {
+    /// None: [`App::use_cors`] has not been called
+    #[default]
+    Off,
+    /// The ones that select a policy by name: there was no default one to apply to the others
+    Named,
+    /// All but the ones that CORS is disabled for
+    All,
+}
+
+impl CorsCoverage {
+    /// Whether the middleware applies a policy to an endpoint, and so answers its preflight;
+    /// `bound` is what the endpoint, or a group around it, selects
+    #[inline]
+    pub(crate) fn includes(self, bound: Option<&CorsOverride>) -> bool {
+        match bound {
+            Some(CorsOverride::Disabled) => false,
+            Some(CorsOverride::Named(_)) => self != Self::Off,
+            Some(CorsOverride::Inherit) | None => self == Self::All,
+        }
+    }
 }
 
 /// Describes how CORS bound to a route
@@ -720,6 +745,19 @@ impl CorsRegistry {
         self.default.is_some() || !self.named.is_empty()
     }
 
+    /// Records that the CORS middleware is in the pipeline, and returns the policy it applies
+    /// to the endpoints that select none
+    #[inline]
+    pub(crate) fn enable(&mut self) -> Option<Arc<CorsHeaders>> {
+        let coverage = match self.default {
+            Some(_) => CorsCoverage::All,
+            None => CorsCoverage::Named,
+        };
+        // Called again, it adds one more middleware, and the first one keeps its policy
+        self.coverage = self.coverage.max(coverage);
+        self.default.clone()
+    }
+
     /// Sets the default CORS policy
     #[inline]
     pub(crate) fn set_default(&mut self, cfg: CorsConfig) {
@@ -753,12 +791,6 @@ impl CorsRegistry {
                 `App::with_cors(|cors| cors.with_name({name:?}) ...)`"
             ),
         }
-    }
-
-    /// Returns default CORS policy
-    #[inline]
-    pub(crate) fn get_default(&self) -> Option<&Arc<CorsHeaders>> {
-        self.default.as_ref()
     }
 }
 
@@ -1435,5 +1467,42 @@ mod tests {
         app.group("/api", |api| {
             api.cors_with("admin");
         });
+    }
+
+    #[test]
+    fn it_covers_the_endpoints_the_middleware_has_a_policy_for() {
+        let named = CorsOverride::Named(Arc::new(CorsConfig::default().precompute()));
+
+        for (coverage, by_name, by_default) in [
+            (CorsCoverage::Off, false, false),
+            (CorsCoverage::Named, true, false),
+            (CorsCoverage::All, true, true),
+        ] {
+            assert_eq!(coverage.includes(Some(&named)), by_name, "{coverage:?}");
+            assert_eq!(coverage.includes(None), by_default, "{coverage:?}");
+            assert_eq!(
+                coverage.includes(Some(&CorsOverride::Inherit)),
+                by_default,
+                "{coverage:?}"
+            );
+            assert!(!coverage.includes(Some(&CorsOverride::Disabled)));
+        }
+    }
+
+    /// The middleware takes the default policy when it is added, so one set later covers
+    /// nothing until `use_cors` is called again
+    #[test]
+    fn it_covers_by_the_policies_there_are_when_the_middleware_is_added() {
+        let mut app = App::new().with_cors(|cors| cors.with_name("api"));
+        assert_eq!(app.cors.coverage, CorsCoverage::Off);
+
+        app.use_cors();
+        assert_eq!(app.cors.coverage, CorsCoverage::Named);
+
+        let mut app = app.with_cors(|cors| cors.with_any_origin());
+        assert_eq!(app.cors.coverage, CorsCoverage::Named);
+
+        app.use_cors();
+        assert_eq!(app.cors.coverage, CorsCoverage::All);
     }
 }

@@ -52,13 +52,20 @@ where
 
         if let Some((item, q_val)) = parts {
             let item = T::from_str(item)?;
-            let q = &q_val[0..2];
-            if Self::PREFIX.contains(&q) {
-                let q_val = &q_val[2..];
-                let value = q_val.parse::<f32>().map_err(QualityError::parsing_error)?;
+            // What follows the delimiter comes from the client, and can be shorter than `q=`
+            let Some(q_val) = Self::PREFIX
+                .iter()
+                .find_map(|prefix| q_val.strip_prefix(prefix))
+            else {
+                return Ok(Quality::ranked(item));
+            };
+
+            let value = q_val.parse::<f32>().map_err(QualityError::parsing_error)?;
+            // `f32` parses `nan` and `inf` as well, and the first has no place in an order
+            if (0.0..=1.0).contains(&value) {
                 Ok(Quality::new(item, value))
             } else {
-                Ok(Quality::ranked(item))
+                Err(QualityError::out_of_range())
             }
         } else if let Ok(item) = T::from_str(s) {
             Ok(Quality::ranked(item))
@@ -73,6 +80,11 @@ impl QualityError {
     #[inline]
     fn parsing_error(err: ParseFloatError) -> Error {
         Error::client_error(format!("Q-value error: {err}"))
+    }
+
+    #[inline]
+    fn out_of_range() -> Error {
+        Error::client_error("Q-value error: not a number from 0 to 1")
     }
 
     #[inline]
@@ -122,6 +134,46 @@ mod tests {
         let quality = Quality::<Encoding>::from_str(str);
 
         assert!(quality.is_err());
+    }
+
+    #[test]
+    fn it_parses_a_parameter_shorter_than_a_q_value() {
+        for str in ["identity;", "identity; ", "identity;q", "identity;="] {
+            let quality = Quality::<Encoding>::from_str(str).unwrap();
+
+            assert_eq!(quality.item, Encoding::Identity, "{str:?}");
+            assert_eq!(quality.value, Encoding::Identity.rank() as f32, "{str:?}");
+        }
+    }
+
+    #[test]
+    fn it_parses_a_parameter_with_no_character_boundary_inside_a_q_prefix() {
+        // Two bytes into it is the middle of a character
+        let quality = Quality::<Encoding>::from_str("identity;q\u{20ac}").unwrap();
+
+        assert_eq!(quality.item, Encoding::Identity);
+    }
+
+    #[test]
+    fn it_takes_a_q_value_from_0_to_1_only() {
+        for str in [
+            "identity;q=0",
+            "identity;q=0.001",
+            "identity;q=1",
+            "identity;q=1.000",
+        ] {
+            assert!(Quality::<Encoding>::from_str(str).is_ok(), "{str:?}");
+        }
+        for str in [
+            "identity;q=nan",
+            "identity;q=NaN",
+            "identity;q=-nan",
+            "identity;q=inf",
+            "identity;q=-1",
+            "identity;q=1.1",
+        ] {
+            assert!(Quality::<Encoding>::from_str(str).is_err(), "{str:?}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::{
     App,
     app::{
         AppEnv,
+        accept::{ConnectionLimit, accept},
         host::{HostHeader, is_valid_host},
         shutdown::drain_connections,
     },
@@ -23,7 +24,7 @@ use std::{
 
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{OwnedSemaphorePermit, watch},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -40,8 +41,14 @@ use tokio_rustls::{
 
 use crate::tls::https_redirect::HttpsRedirectionMiddleware;
 
+#[cfg(feature = "tracing")]
+use crate::server::log_connection_error;
+
+#[cfg(feature = "http1")]
+use hyper_util::rt::TokioTimer;
+
 #[cfg(feature = "http2")]
-use hyper_util::rt::TokioExecutor;
+use {crate::server::PrefaceDeadline, hyper_util::rt::TokioExecutor};
 
 #[cfg(all(feature = "http1", feature = "http2"))]
 use hyper_util::server::conn::auto;
@@ -880,13 +887,17 @@ impl App {
     /// Serves the HTTPS redirection on `http_port` until the server shuts down.
     ///
     /// The returned task ends once the listener's own connections have drained or been closed,
-    /// so the caller awaits it to return with none of them still running.
+    /// so the caller awaits it to return with none of them still running. The connections are
+    /// held to the limits of the server's own port: they count towards `connections`, and have
+    /// `header_read_timeout` to send the head of a request.
     #[must_use = "the redirection listener has to be awaited for its connections to be drained"]
     pub(super) fn run_https_redirection_middleware(
         socket: SocketAddr,
         http_port: u16,
         shutdown_tx: Arc<watch::Sender<()>>,
         shutdown_timeout: Duration,
+        header_read_timeout: Option<Duration>,
+        connections: ConnectionLimit,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let https_port = socket.port();
@@ -898,13 +909,18 @@ impl App {
                 let graceful_shutdown = GracefulShutdown::new();
                 let force_close = CancellationToken::new();
                 loop {
-                    let (stream, _) = tokio::select! {
+                    let stream = tokio::select! {
                         _ = shutdown_tx.closed() => break,
-                        Ok(connection) = tcp_listener.accept() => connection
+                        stream = accept(&tcp_listener) => stream,
+                    };
+                    let Ok(permit) = connections.try_acquire() else {
+                        continue;
                     };
                     Self::serve_http_redirection(
                         https_port,
                         stream,
+                        permit,
+                        header_read_timeout,
                         &graceful_shutdown,
                         force_close.child_token(),
                     );
@@ -926,20 +942,37 @@ impl App {
     fn serve_http_redirection(
         https_port: u16,
         stream: TcpStream,
+        permit: Option<OwnedSemaphorePermit>,
+        header_read_timeout: Option<Duration>,
         graceful_shutdown: &GracefulShutdown,
         closed: CancellationToken,
     ) {
+        // Telling HTTP/1 from HTTP/2, or waiting for the HTTP/2 preface, is timed apart from
+        // the head of a request, as it is on the server's own port
+        #[cfg(feature = "http2")]
+        let stream = PrefaceDeadline::new(stream, header_read_timeout, false);
         let io = TokioIo::new(stream);
         let watcher = graceful_shutdown.watcher();
 
         tokio::spawn(async move {
+            let _permit = permit;
+
             #[cfg(all(feature = "http1", not(feature = "http2")))]
-            let connection_builder = http1::Builder::new();
+            let mut connection_builder = http1::Builder::new();
+            #[cfg(all(feature = "http1", not(feature = "http2")))]
+            connection_builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
 
             // A plain-HTTP port is where a browser arrives with HTTP/1.1, so with HTTP/2 enabled
             // as well the listener has to tell the two apart rather than expect HTTP/2 alone
             #[cfg(all(feature = "http1", feature = "http2"))]
-            let connection_builder = auto::Builder::new(TokioExecutor::new());
+            let mut connection_builder = auto::Builder::new(TokioExecutor::new());
+            #[cfg(all(feature = "http1", feature = "http2"))]
+            connection_builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
 
             #[cfg(all(feature = "http2", not(feature = "http1")))]
             let connection_builder = http2::Builder::new(TokioExecutor::new());
@@ -950,8 +983,13 @@ impl App {
             tokio::select! {
                 result = watcher.watch(connection) => {
                     if let Err(_err) = result {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!("error serving connection: {_err:#}");
+                        #[cfg(all(feature = "tracing", feature = "http1", feature = "http2"))]
+                        log_connection_error(&*_err);
+                        #[cfg(all(
+                            feature = "tracing",
+                            not(all(feature = "http1", feature = "http2"))
+                        ))]
+                        log_connection_error(&_err);
                     }
                 },
                 _ = closed.cancelled() => {},
