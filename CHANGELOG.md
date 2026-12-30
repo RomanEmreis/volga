@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-# Unreleased
+# 0.17.1
 
 ## Added
 * Enums are described in the OpenAPI document. An enum without data is a string with the names it takes, and one with data is `oneOf` its variants. A body or query struct with an enum field had no schema at all. An enum with `#[serde(tag = "..")]` or `#[serde(untagged)]` does not tell serde its variants, so a field of such a type is described as any value, a tuple as well, and the fields beside it as usual; debug builds name each such field at startup. `UndescribedInput::any_values` returns them.
