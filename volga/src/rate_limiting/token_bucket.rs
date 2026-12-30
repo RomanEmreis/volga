@@ -54,7 +54,13 @@ impl TokenBucket {
     ///
     /// Stale state is removed lazily, by later requests; there is no background task.
     ///
-    /// Default: 1 minute.
+    /// It is kept at least for as long as an empty bucket takes to fill up,
+    /// `capacity / refill_rate` seconds, and a shorter period is raised to that: a client does
+    /// not get a full bucket early because its state is gone. A bucket with a `refill_rate` of
+    /// `0.0` never fills up, so there the period is how long a client has to stay away to be
+    /// given a new one.
+    ///
+    /// Default: 1 minute, or that time if it is longer.
     ///
     /// # Example
     /// ```no_run
@@ -162,7 +168,8 @@ mod tests {
 
         assert_eq!(limiter.capacity(), 100);
         assert_eq!(limiter.refill_rate(), 1.0);
-        assert_eq!(limiter.eviction_grace_secs(), 60);
+        // The bucket takes longer to fill up than the default of a minute
+        assert_eq!(limiter.eviction_grace_secs(), 100);
     }
 
     #[test]

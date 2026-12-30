@@ -21,6 +21,14 @@
 //!     // ...
 //! }
 //! ```
+//!
+//! ## Eviction
+//!
+//! The eviction grace period of the params is never shorter than the state of a key takes to
+//! become that of a new one, so dropping a key after it does not change what is allowed.
+//! Dropping one earlier, by a shorter TTL for instance, gives its client the limit back
+//! before it is due. The one exception is a token bucket that is not refilled, whose state
+//! never becomes that of a new one.
 
 /// Parameters for a single [`FixedWindowStore`] operation.
 ///

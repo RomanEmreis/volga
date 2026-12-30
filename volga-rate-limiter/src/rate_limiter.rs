@@ -138,7 +138,7 @@ impl TimeSource for SystemTimeSource {
 
 #[cfg(test)]
 pub(super) mod test_utils {
-    use super::{MICROS_PER_SEC, TimeSource};
+    use super::{MICROS_PER_SEC, RateLimiter, TimeSource};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -162,6 +162,35 @@ pub(super) mod test_utils {
     impl TimeSource for MockTimeSource {
         fn now_micros(&self) -> u64 {
             *self.current_time.lock().unwrap()
+        }
+    }
+
+    /// Checks one key with both limiters, which share `time`, after pauses of up to
+    /// `max_pause` seconds, and asserts that they always agree
+    pub(super) fn assert_same_answers(
+        time: &MockTimeSource,
+        max_pause: u64,
+        evicting: &impl RateLimiter,
+        keeping: &impl RateLimiter,
+    ) {
+        // A linear congruential generator: the same pauses in every run
+        let mut state = 1u64;
+        for check in 0..10_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // Most of the pauses are short, so that the limit is reached
+            let pause = match (state >> 33) % 4 {
+                0 => (state >> 40) % (max_pause + 1),
+                _ => 0,
+            };
+            time.advance(pause);
+
+            assert_eq!(
+                evicting.check(1),
+                keeping.check(1),
+                "check {check}, after a pause of {pause} s"
+            );
         }
     }
 }

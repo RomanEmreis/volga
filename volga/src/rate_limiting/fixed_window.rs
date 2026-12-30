@@ -45,6 +45,9 @@ impl FixedWindow {
     ///
     /// Stale state is removed lazily, by later requests; there is no background task.
     ///
+    /// It is kept for a window at least, and a shorter period is raised to that: the limit of a
+    /// client does not come back early because its state is gone.
+    ///
     /// Default: twice the window.
     ///
     /// # Example
