@@ -278,7 +278,7 @@ impl OAuthConfig {
             refresh_cooldown: self.refresh_cooldown,
             max_key_age: self.max_key_age,
             keys: RwLock::new(None),
-            refresh: Mutex::new(None),
+            refresh: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -428,8 +428,8 @@ pub(crate) struct JwksStore {
     max_key_age: Duration,
     keys: RwLock<Option<Arc<Keys>>>,
     /// Time of the last refresh attempt; the lock also single-flights
-    /// concurrent refreshes
-    refresh: Mutex<Option<Instant>>,
+    /// concurrent refreshes. The task of a refresh owns it, hence the `Arc`
+    refresh: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Debug for JwksStore {
@@ -461,7 +461,7 @@ impl JwksStore {
     /// An unknown `kid` after a (possibly rate-limited) refresh is an
     /// invalid token (401-class error); a store that has never managed to
     /// load keys is a server-side problem (503-class error).
-    pub(crate) async fn key_for(&self, kid: Option<&str>) -> Result<KeyEntry, Error> {
+    pub(crate) async fn key_for(self: &Arc<Self>, kid: Option<&str>) -> Result<KeyEntry, Error> {
         if let Some(keys) = self.current()
             && let Some(entry) = keys.lookup(kid)
         {
@@ -508,10 +508,18 @@ impl JwksStore {
     }
 
     /// Refetches the JWKS (and the metadata naming it, unless a `jwks_uri`
-    /// is configured) unless a refresh ran within the cooldown; concurrent callers wait for the in-flight refresh and
-    /// return without issuing their own
-    async fn refresh(&self) -> Result<(), Error> {
-        let mut last_attempt = self.refresh.lock().await;
+    /// is configured) unless a refresh ran within the cooldown; concurrent
+    /// callers wait for the in-flight refresh and return without issuing
+    /// their own
+    ///
+    /// The fetch runs in a task of its own, which holds the lock until it is
+    /// done. A caller is a request, dropped as soon as its client disconnects,
+    /// and a fetch dropped with it would have spent the cooldown on nothing:
+    /// for the rest of it every request would be answered from the keys there
+    /// were before, or `503` with none. Every request the task makes has the
+    /// timeout of [`ClientConfig`], so the lock is always given back.
+    async fn refresh(self: &Arc<Self>) -> Result<(), Error> {
+        let mut last_attempt = Arc::clone(&self.refresh).lock_owned().await;
         if let Some(at) = *last_attempt
             && at.elapsed() < self.refresh_cooldown
         {
@@ -520,15 +528,28 @@ impl JwksStore {
         }
         *last_attempt = Some(Instant::now());
 
-        let result = self.fetch_latest().await;
-        if result.is_err() && self.current().is_none() {
-            // the cooldown protects an existing key set from unknown-kid
-            // floods; a failed initial load has nothing to protect - the
-            // next request should retry instead of serving 503 for the
-            // whole window (still one attempt at a time via the lock)
-            *last_attempt = None;
-        }
-        result
+        let store = Arc::clone(self);
+        let fetch = async move {
+            let result = store.fetch_latest().await;
+            if result.is_err() && store.current().is_none() {
+                // the cooldown protects an existing key set from unknown-kid
+                // floods; a failed initial load has nothing to protect - the
+                // next request should retry instead of serving 503 for the
+                // whole window (still one attempt at a time via the lock)
+                *last_attempt = None;
+            }
+            result
+        };
+
+        // what the fetch logs belongs to the request that started it
+        #[cfg(feature = "tracing")]
+        let fetch = tracing::Instrument::in_current_span(fetch);
+
+        tokio::spawn(fetch).await.unwrap_or_else(|err| {
+            Err(Error::server_error(format!(
+                "OAuth issuer keys could not be fetched: {err}"
+            )))
+        })
     }
 
     /// Fetches the JWKS, from the configured `jwks_uri` or from the one

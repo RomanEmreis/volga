@@ -6,6 +6,7 @@ use std::{
     sync::Once,
     time::{Duration, Instant},
 };
+use volga::Limit;
 use volga::headers::{LOCATION, STRICT_TRANSPORT_SECURITY};
 use volga::http::StatusCode;
 use volga::test::TestServer;
@@ -446,6 +447,90 @@ async fn it_answers_400_to_a_request_with_no_host() {
         "unexpected response: {response}"
     );
 
+    server.shutdown().await;
+}
+
+/// Reads until the server closes the connection, and fails if it has not in five seconds
+async fn assert_closed(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut received = Vec::new();
+    // A reset is a closed connection too
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut received))
+        .await
+        .expect("the connection is still open");
+}
+
+/// The redirection port gives a client as long as the server's own port does to send the head
+/// of a request, or anything at all
+#[tokio::test]
+async fn it_times_out_an_unfinished_request_to_the_redirection_port() {
+    use tokio::io::AsyncWriteExt;
+
+    init_crypto();
+
+    let http_port = TestServer::get_free_port();
+    let server = TestServer::builder()
+        .configure(move |app| {
+            app.set_tls(TlsConfig::from_pem_files(
+                "tests/tls/server.pem",
+                "tests/tls/server.key",
+            ))
+            .with_tls(|tls| tls.with_https_redirection().with_http_port(http_port))
+            .with_header_read_timeout(Limit::Limited(Duration::from_millis(300)))
+        })
+        .build()
+        .await;
+
+    let mut silent = connect(http_port).await;
+    let mut unfinished = connect(http_port).await;
+    #[cfg(feature = "http1")]
+    let head = b"GET /tls HTTP/1.1\r\nHost: localhost\r\n";
+    #[cfg(not(feature = "http1"))]
+    let head = b"PRI * HTTP/2.0\r\n";
+    unfinished.write_all(head).await.unwrap();
+
+    assert_closed(&mut silent).await;
+    assert_closed(&mut unfinished).await;
+
+    server.shutdown().await;
+}
+
+/// `with_max_connections` is one limit for both ports
+#[tokio::test]
+async fn it_counts_connections_to_the_redirection_port_towards_the_limit() {
+    use tokio::io::AsyncReadExt;
+
+    init_crypto();
+
+    let http_port = TestServer::get_free_port();
+    let server = TestServer::builder()
+        .configure(move |app| {
+            app.set_tls(TlsConfig::from_pem_files(
+                "tests/tls/server.pem",
+                "tests/tls/server.key",
+            ))
+            .with_tls(|tls| tls.with_https_redirection().with_http_port(http_port))
+            .with_max_connections(Limit::Limited(1))
+        })
+        .build()
+        .await;
+
+    // A connection let in stays open, and one over the limit is closed at once. The one that
+    // holds the only place at first may be left from waiting for the ports to be taken
+    let mut held = connect(http_port).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Ok(Err(_closed)) =
+        tokio::time::timeout(Duration::from_millis(200), held.read_u8()).await
+    {
+        assert!(Instant::now() < deadline, "no connection was let in");
+        held = connect(http_port).await;
+    }
+
+    assert_closed(&mut connect(http_port).await).await;
+    assert_closed(&mut connect(server.port).await).await;
+
+    drop(held);
     server.shutdown().await;
 }
 

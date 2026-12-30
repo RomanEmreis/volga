@@ -358,7 +358,15 @@ impl RouteEndpoint {
     pub(super) fn cmp(&self, method: &Method) -> std::cmp::Ordering {
         let left = method_order(&self.method);
         let right = method_order(method);
-        left.cmp(&right)
+
+        match left.cmp(&right) {
+            // The methods with no place of their own share the last one, and are told apart
+            // there by name
+            std::cmp::Ordering::Equal if left == OTHER_METHODS => {
+                self.method.as_str().cmp(method.as_str())
+            }
+            ordering => ordering,
+        }
     }
 }
 
@@ -1497,6 +1505,10 @@ pub(crate) fn split_path(path: &str) -> impl Iterator<Item = &str> + Clone {
     memchr_split_nonempty(PATH_SEPARATOR, path)
 }
 
+/// The place in [`method_order`] of every method that has none of its own, such as `QUERY`
+const OTHER_METHODS: u8 = u8::MAX;
+
+/// The place of a method among the endpoints of a route, the common ones first
 #[inline(always)]
 fn method_order(method: &Method) -> u8 {
     match *method {
@@ -1509,7 +1521,7 @@ fn method_order(method: &Method) -> u8 {
         Method::HEAD => 6,
         Method::CONNECT => 7,
         Method::TRACE => 8,
-        _ => 255,
+        _ => OTHER_METHODS,
     }
 }
 

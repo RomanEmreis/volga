@@ -287,6 +287,58 @@ async fn it_returns_default_brotli_compressed() {
     server.shutdown().await;
 }
 
+/// The response to a request with the given `Accept-Encoding`
+async fn respond_to(accept_encoding: String) -> reqwest::Result<reqwest::Response> {
+    let server = TestServer::spawn(|app| {
+        app.use_compression();
+        app.map_get("/compressed", || async { ok!(get_test_data()) });
+    })
+    .await;
+
+    let response = server
+        .client_builder()
+        .no_gzip()
+        .build()
+        .unwrap()
+        .get(server.url("/compressed"))
+        .header("accept-encoding", accept_encoding)
+        .send()
+        .await;
+
+    server.shutdown().await;
+    response
+}
+
+#[tokio::test]
+async fn it_takes_an_encoding_with_an_empty_parameter() {
+    for accept_encoding in ["gzip;", "gzip;q", "gzip; "] {
+        let response = respond_to(accept_encoding.into()).await.unwrap();
+
+        assert_eq!(response.status(), 200, "{accept_encoding:?}");
+        assert_eq!(
+            response.headers().get("content-encoding").unwrap(),
+            "gzip",
+            "{accept_encoding:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn it_skips_the_encodings_whose_q_value_is_not_a_number() {
+    let accept_encoding = (0..64)
+        .map(|i| match i % 3 {
+            0 => "br;q=nan".to_owned(),
+            _ => format!("gzip;q=0.{:02}", i * 37 % 100),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let response = respond_to(accept_encoding).await.unwrap();
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers().get("content-encoding").unwrap(), "gzip");
+}
+
 fn get_test_data() -> Vec<serde_json::Value> {
     let mut values: Vec<serde_json::Value> = Vec::new();
     for i in 0..10000 {

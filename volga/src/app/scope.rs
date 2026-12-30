@@ -255,7 +255,7 @@ fn dispatch(
         request.method(),
         request.uri(),
         #[cfg(feature = "middleware")]
-        env.cors.is_enabled,
+        env.cors.coverage,
         #[cfg(feature = "middleware")]
         request.headers(),
     );

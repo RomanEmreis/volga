@@ -10,7 +10,7 @@ use serde_json::json;
 use std::{
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -124,6 +124,7 @@ struct Issuer {
     server: TestServer,
     jwks: Arc<RwLock<serde_json::Value>>,
     jwks_hits: Arc<AtomicUsize>,
+    jwks_delay: Arc<AtomicU64>,
     available: Arc<AtomicBool>,
 }
 
@@ -136,6 +137,11 @@ impl Issuer {
         *self.jwks.write().unwrap() = json!({ "keys": [jwk(kid)] });
     }
 
+    fn set_jwks_delay(&self, delay: Duration) {
+        self.jwks_delay
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
     fn set_available(&self, up: bool) {
         self.available.store(up, Ordering::SeqCst);
     }
@@ -145,14 +151,16 @@ impl Issuer {
 /// (the issuer is derived from the `Host` header, so the dynamically
 /// assigned port needs no coordination) and a mutable JWKS endpoint.
 /// `set_available(false)` makes the metadata endpoint answer 500 to
-/// simulate an outage.
+/// simulate an outage, and `set_jwks_delay` the JWKS endpoint slow.
 async fn spawn_issuer(initial_kid: &str) -> Issuer {
     let jwks = Arc::new(RwLock::new(json!({ "keys": [jwk(initial_kid)] })));
     let jwks_hits = Arc::new(AtomicUsize::new(0));
+    let jwks_delay = Arc::new(AtomicU64::new(0));
     let available = Arc::new(AtomicBool::new(true));
 
     let served = jwks.clone();
     let hits = jwks_hits.clone();
+    let delay = jwks_delay.clone();
     let up = available.clone();
     let server = TestServer::spawn(move |app| {
         app.map_get(
@@ -176,8 +184,10 @@ async fn spawn_issuer(initial_kid: &str) -> Issuer {
         app.map_get("/jwks", move || {
             let served = served.clone();
             let hits = hits.clone();
+            let delay = Duration::from_millis(delay.load(Ordering::SeqCst));
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
                 let document = served.read().unwrap().clone();
                 volga::ok!(document)
             }
@@ -189,6 +199,7 @@ async fn spawn_issuer(initial_kid: &str) -> Issuer {
         server,
         jwks,
         jwks_hits,
+        jwks_delay,
         available,
     }
 }
@@ -673,6 +684,48 @@ async fn it_recovers_immediately_after_a_failed_initial_load() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
+
+    resource.shutdown().await;
+    issuer.server.shutdown().await;
+}
+
+/// A client that disconnects takes its request with it, but not the keys the request has
+/// started to fetch: the cooldown is spent on them
+#[tokio::test]
+async fn it_finishes_a_refresh_whose_request_is_gone() {
+    let issuer = spawn_issuer("key-1").await;
+    let resource = spawn_resource(issuer.url(), Duration::from_secs(3600)).await;
+    let token = sign_token("key-1", &issuer.url(), "admin");
+
+    issuer.set_jwks_delay(Duration::from_millis(500));
+    let abandoned = tokio::spawn(
+        resource
+            .client()
+            .get(resource.url("/protected"))
+            .bearer_auth(&token)
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while issuer.jwks_hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the request fetches the keys");
+    abandoned.abort();
+    // time for the server to see the connection closed and drop the request
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let res = resource
+        .client()
+        .get(resource.url("/protected"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), 200);
+    assert_eq!(issuer.jwks_hits.load(Ordering::SeqCst), 1);
 
     resource.shutdown().await;
     issuer.server.shutdown().await;

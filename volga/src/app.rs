@@ -7,6 +7,7 @@ use crate::{
     http::request::request_body_limit::RequestBodyLimit,
     server::{LingeringStream, Server},
 };
+use accept::{ConnectionLimit, accept};
 use connection::Connection;
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 
@@ -23,7 +24,7 @@ use tokio::{
     io,
     net::{TcpListener, TcpStream},
     signal,
-    sync::{Semaphore, watch},
+    sync::watch,
 };
 
 #[cfg(unix)]
@@ -74,6 +75,7 @@ pub use crate::limits::Http2Limits;
 use crate::app::shutdown::{DEFAULT_SHUTDOWN_TIMEOUT, ShutdownHandle, drain_connections};
 pub(crate) use app_env::AppEnv;
 
+pub(crate) mod accept;
 mod app_env;
 pub(crate) mod connection;
 mod greeter;
@@ -760,6 +762,8 @@ impl App {
     /// - `Limited(n)`: At most `n` concurrent connections are allowed.
     /// - `Unlimited`: Disables connection limiting entirely.
     ///
+    /// The connections to the port of the HTTPS redirection count towards the same limit.
+    ///
     /// # Example
     /// ```no_run
     /// use volga::{App, Limit};
@@ -786,7 +790,8 @@ impl App {
     /// bytes of a connection where the server tells HTTP/1 from HTTP/2 by them - with both
     /// protocols enabled, or with WebSockets - or waits for the HTTP/2 preface. Each of these
     /// steps has the whole timeout. Past its preface an HTTP/2 connection is not timed: its
-    /// requests are frames on a connection that has already been set up.
+    /// requests are frames on a connection that has already been set up. The port of the HTTPS
+    /// redirection is timed the same way.
     ///
     /// The timeout costs about 280 ns per request: 2.8% of the throughput of a plain-text
     /// HTTP/1 benchmark at a million requests a second, and a smaller share for handlers that
@@ -1121,7 +1126,7 @@ impl App {
             .as_ref()
             .map(|config| config.https_redirection_config);
 
-        let active_connections = self.active_connections();
+        let connections = ConnectionLimit::new(self.max_connections);
 
         // Everything that can refuse to start is settled here - a dependency graph that does
         // not resolve, a TLS key that does not load - and nothing is spawned or bound until
@@ -1171,6 +1176,8 @@ impl App {
                     config.http_port,
                     shutdown_tx.clone(),
                     shutdown_timeout,
+                    app_instance.header_read_timeout,
+                    connections.clone(),
                 )
             });
 
@@ -1190,24 +1197,14 @@ impl App {
         let force_close = CancellationToken::new();
 
         loop {
-            let (stream, _) = tokio::select! {
-                Ok(connection) = tcp_listener.accept() => connection,
+            let stream = tokio::select! {
+                stream = accept(&tcp_listener) => stream,
                 _ = shutdown_tx.closed() => break,
             };
 
-            let permit = match active_connections.as_ref() {
-                Some(sem) => match sem.clone().try_acquire_owned() {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            "incoming connection rejected: max_connections limit reached"
-                        );
-                        drop(stream);
-                        continue;
-                    }
-                },
-                None => None,
+            // With every place taken the connection is dropped, which closes it
+            let Ok(permit) = connections.try_acquire() else {
+                continue;
             };
 
             if let Some(no_delay) = no_delay
@@ -1293,14 +1290,6 @@ impl App {
             tracing::warn!(
                 "connections still open after {timeout:?} of the shutdown have been closed"
             );
-        }
-    }
-
-    #[inline]
-    fn active_connections(&self) -> Option<Arc<Semaphore>> {
-        match self.max_connections {
-            Limit::Limited(n) => Some(Arc::new(Semaphore::new(n))),
-            _ => None,
         }
     }
 
