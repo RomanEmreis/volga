@@ -53,7 +53,11 @@ impl Gcra {
     ///
     /// Stale state is removed lazily, by later requests; there is no background task.
     ///
-    /// Default: 1 minute.
+    /// It is kept at least for as long as a spent burst takes to recover,
+    /// `burst / rate_per_second` seconds, and a shorter period is raised to that: a client does
+    /// not get the burst back early because its state is gone.
+    ///
+    /// Default: 1 minute, or that time if it is longer.
     ///
     /// # Example
     /// ```no_run

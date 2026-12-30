@@ -85,7 +85,9 @@ impl TokenBucketStore for MyRedisStore {
 
 > **Note:** Backends with built-in TTL support (like Redis) can skip manual
 > eviction - the eviction grace parameters are designed for in-memory stores
-> that perform lazy cleanup.
+> that perform lazy cleanup. Make the TTL at least as long as the grace period
+> of the parameters: a key dropped earlier gives its client the limit back
+> before it is due.
 
 ## Time Source Abstraction
 

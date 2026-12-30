@@ -155,6 +155,8 @@ impl SlidingWindowStore for InMemorySlidingWindowStore {
 ///
 /// Like the fixed window limiter, entries are evicted during `check` calls when
 /// they exceed `eviction_grace_secs`, those of keys that never come back included.
+/// The period is never shorter than two windows, which is how long the requests of a
+/// window count.
 ///
 /// ## When to use
 ///
@@ -286,15 +288,25 @@ impl<T: TimeSource, S: SlidingWindowStore> SlidingWindowRateLimiter<T, S> {
             store,
             max_requests,
             window_size_secs,
-            eviction_grace_secs: window_size_secs.saturating_mul(2),
+            eviction_grace_secs: Self::counted_for(window_size_secs),
             time_source,
         }
+    }
+
+    /// How long after the start of a window, in seconds, the requests in it count: in that
+    /// window, and with a falling weight in the next one
+    #[inline]
+    fn counted_for(window_size_secs: u64) -> u64 {
+        window_size_secs.saturating_mul(2)
     }
 
     /// Sets the eviction grace period for inactive entries.
     ///
     /// Entries that have not been accessed for longer than this duration
     /// may be removed during subsequent `check` calls.
+    ///
+    /// A period shorter than two windows is raised to two windows, so that a client does not
+    /// get its limit back while its requests still count.
     ///
     /// # Example
     /// ```
@@ -306,7 +318,9 @@ impl<T: TimeSource, S: SlidingWindowStore> SlidingWindowRateLimiter<T, S> {
     /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
-        self.eviction_grace_secs = eviction.as_secs();
+        self.eviction_grace_secs = eviction
+            .as_secs()
+            .max(Self::counted_for(self.window_size_secs));
     }
 
     /// Maximum number of allowed requests per window.
@@ -323,7 +337,8 @@ impl<T: TimeSource, S: SlidingWindowStore> SlidingWindowRateLimiter<T, S> {
 
     /// Time after which inactive entries are eligible for eviction.
     ///
-    /// This value is independent of `window_size_secs` and is used solely to limit memory growth.
+    /// It is at least twice `window_size_secs`, so it bounds the memory in use and does not
+    /// affect the limit.
     #[inline(always)]
     pub fn eviction_grace_secs(&self) -> u64 {
         self.eviction_grace_secs
@@ -332,7 +347,7 @@ impl<T: TimeSource, S: SlidingWindowStore> SlidingWindowRateLimiter<T, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::MockTimeSource;
+    use super::super::test_utils::{MockTimeSource, assert_same_answers};
     use super::*;
 
     #[test]
@@ -518,6 +533,48 @@ mod tests {
 
         time.advance(1000);
         assert!(limiter.check(u64::MAX));
+
+        assert_eq!(limiter.store.storage.len(), 1);
+    }
+
+    #[test]
+    fn it_counts_the_previous_window_with_a_short_eviction_period() {
+        let time = MockTimeSource::new(0);
+        let mut limiter =
+            SlidingWindowRateLimiter::with_time_source(10, Duration::from_secs(60), time.clone());
+        limiter.set_eviction(Duration::from_secs(10));
+        (0..10).for_each(|_| assert!(limiter.check(1)));
+
+        time.advance(11);
+        assert!(!limiter.check(1));
+
+        // Half of the next window has passed, so half of the requests still count
+        time.advance(79);
+        assert_eq!((0..10).filter(|_| limiter.check(1)).count(), 5);
+    }
+
+    #[test]
+    fn it_answers_the_same_with_and_without_eviction() {
+        let time = MockTimeSource::new(0);
+        let new =
+            || SlidingWindowRateLimiter::with_time_source(5, Duration::from_secs(60), time.clone());
+        let (mut evicting, mut keeping) = (new(), new());
+        evicting.set_eviction(Duration::ZERO);
+        keeping.set_eviction(Duration::MAX);
+
+        assert_same_answers(&time, 250, &evicting, &keeping);
+    }
+
+    #[test]
+    fn it_releases_a_key_once_its_requests_do_not_count() {
+        let time = MockTimeSource::new(0);
+        let mut limiter =
+            SlidingWindowRateLimiter::with_time_source(1, Duration::from_secs(60), time.clone());
+        limiter.set_eviction(Duration::from_secs(10));
+        limiter.check(1);
+
+        time.advance(121);
+        limiter.check(2);
 
         assert_eq!(limiter.store.storage.len(), 1);
     }

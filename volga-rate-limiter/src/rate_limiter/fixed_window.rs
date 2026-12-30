@@ -120,6 +120,9 @@ impl FixedWindowStore for InMemoryFixedWindowStore {
 /// keys at most once per grace period, so a key that never comes back is released
 /// too. No background cleanup task is used.
 ///
+/// The period is never shorter than a window: an entry evicted within its window would give
+/// its client the whole limit back.
+///
 /// ## When to use
 ///
 /// This limiter is suitable when:
@@ -256,6 +259,9 @@ impl<T: TimeSource, S: FixedWindowStore> FixedWindowRateLimiter<T, S> {
     ///
     /// This method does not perform immediate eviction.
     ///
+    /// A period shorter than the window is raised to the window, so that a client does not
+    /// get its limit back before the window ends.
+    ///
     /// # Example
     /// ```
     /// use std::time::Duration;
@@ -266,7 +272,7 @@ impl<T: TimeSource, S: FixedWindowStore> FixedWindowRateLimiter<T, S> {
     /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
-        self.eviction_grace_secs = eviction.as_secs();
+        self.eviction_grace_secs = eviction.as_secs().max(self.window_size_secs);
     }
 
     /// Maximum number of allowed requests per window.
@@ -283,7 +289,8 @@ impl<T: TimeSource, S: FixedWindowStore> FixedWindowRateLimiter<T, S> {
 
     /// Time after which inactive entries are eligible for eviction.
     ///
-    /// This value is independent of `window_size_secs` and is used solely to limit memory growth.
+    /// It is at least `window_size_secs`, so it bounds the memory in use and does not affect
+    /// the limit.
     #[inline(always)]
     pub fn eviction_grace_secs(&self) -> u64 {
         self.eviction_grace_secs
@@ -297,7 +304,7 @@ impl<T: TimeSource, S: FixedWindowStore> FixedWindowRateLimiter<T, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::MockTimeSource;
+    use super::super::test_utils::{MockTimeSource, assert_same_answers};
     use super::*;
 
     #[test]
@@ -415,6 +422,49 @@ mod tests {
 
         time.advance(1000);
         assert!(limiter.check(u64::MAX));
+
+        assert_eq!(limiter.store.storage.len(), 1);
+    }
+
+    #[test]
+    fn it_limits_until_the_window_ends_with_a_short_eviction_period() {
+        let time = MockTimeSource::new(0);
+        let mut limiter =
+            FixedWindowRateLimiter::with_time_source(1, Duration::from_secs(60), time.clone());
+        limiter.set_eviction(Duration::from_secs(10));
+
+        assert!(limiter.check(1));
+        for _ in 0..5 {
+            time.advance(11);
+            assert!(!limiter.check(1));
+        }
+
+        time.advance(5);
+        assert!(limiter.check(1));
+    }
+
+    #[test]
+    fn it_answers_the_same_with_and_without_eviction() {
+        let time = MockTimeSource::new(0);
+        let new =
+            || FixedWindowRateLimiter::with_time_source(5, Duration::from_secs(60), time.clone());
+        let (mut evicting, mut keeping) = (new(), new());
+        evicting.set_eviction(Duration::ZERO);
+        keeping.set_eviction(Duration::MAX);
+
+        assert_same_answers(&time, 150, &evicting, &keeping);
+    }
+
+    #[test]
+    fn it_releases_a_key_once_its_window_has_ended() {
+        let time = MockTimeSource::new(0);
+        let mut limiter =
+            FixedWindowRateLimiter::with_time_source(1, Duration::from_secs(60), time.clone());
+        limiter.set_eviction(Duration::from_secs(10));
+        limiter.check(1);
+
+        time.advance(61);
+        limiter.check(2);
 
         assert_eq!(limiter.store.storage.len(), 1);
     }

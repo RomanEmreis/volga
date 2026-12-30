@@ -187,6 +187,10 @@ impl InMemoryTokenBucketStore {
 /// `check` calls, those of keys that never come back included: all of them are
 /// looked at once per grace period at most. No background jobs are required.
 ///
+/// The period is never shorter than the time an empty bucket takes to fill up: an entry
+/// evicted earlier would give its client a full bucket before it is due. A bucket that is
+/// not refilled never fills up, and its key gets a new one after the period.
+///
 /// ## When to use
 ///
 /// This limiter is suitable when:
@@ -227,7 +231,7 @@ impl<T: TimeSource, S: TokenBucketStore> RateLimiter for TokenBucketRateLimiter<
 }
 
 const DEFAULT_SCALE: u64 = MICROS_PER_SEC;
-const DEFAULT_EVICTION: u64 = 60 * MICROS_PER_SEC; // 1 minute
+const DEFAULT_EVICTION: Duration = Duration::from_secs(60);
 
 impl TokenBucketRateLimiter {
     /// Creates a new token bucket rate limiter using the system clock
@@ -248,7 +252,9 @@ impl TokenBucketRateLimiter {
     /// - `refill_rate * scale` exceeds `u64::MAX` when computing the internal fixed-point refill rate.
     ///
     /// A `refill_rate` of `0.0` is **valid** - it means a one-time burst up to
-    /// `capacity` with no subsequent refill.
+    /// `capacity` with no subsequent refill. The key is given a new bucket once it has
+    /// not been checked for the eviction period, 1 minute by default; see
+    /// [`set_eviction`](Self::set_eviction).
     ///
     /// # Example
     /// ```
@@ -325,21 +331,37 @@ impl<T: TimeSource, S: TokenBucketStore> TokenBucketRateLimiter<T, S> {
             .checked_mul(scale)
             .expect("capacity * scale overflow");
 
-        Self {
+        let mut limiter = Self {
             store,
             capacity,
             refill_rate_scaled_per_sec,
             scale,
             capacity_scaled,
-            eviction_grace_us: DEFAULT_EVICTION,
+            eviction_grace_us: 0,
             time_source,
-        }
+        };
+        limiter.set_eviction(DEFAULT_EVICTION);
+        limiter
+    }
+
+    /// How long an empty bucket takes to fill up, in microseconds; `None` if it is not refilled
+    #[inline]
+    fn refill_time_us(&self) -> Option<u64> {
+        let capacity = u128::from(self.capacity_scaled) * u128::from(MICROS_PER_SEC);
+        let rate = u128::from(self.refill_rate_scaled_per_sec);
+
+        (rate > 0).then(|| u64::try_from(capacity.div_ceil(rate)).unwrap_or(u64::MAX))
     }
 
     /// Sets the eviction grace period for inactive entries.
     ///
     /// Entries that have not been accessed for longer than this duration
     /// may be removed during subsequent `check` calls.
+    ///
+    /// A period shorter than an empty bucket takes to fill up, `capacity / refill_rate`
+    /// seconds, is raised to that time, so that a client does not get a full bucket before
+    /// it is due. With a `refill_rate` of `0.0` there is no such time, and the period is how
+    /// long a client has to stay away to be given a new bucket.
     ///
     /// # Example
     /// ```
@@ -351,7 +373,8 @@ impl<T: TimeSource, S: TokenBucketStore> TokenBucketRateLimiter<T, S> {
     /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
-        self.eviction_grace_us = eviction.as_micros().try_into().unwrap_or(u64::MAX);
+        let eviction_us = eviction.as_micros().try_into().unwrap_or(u64::MAX);
+        self.eviction_grace_us = self.refill_time_us().unwrap_or(0).max(eviction_us);
     }
 
     /// Bucket capacity (max tokens).
@@ -375,7 +398,7 @@ impl<T: TimeSource, S: TokenBucketStore> TokenBucketRateLimiter<T, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::MockTimeSource;
+    use super::super::test_utils::{MockTimeSource, assert_same_answers};
     use super::*;
 
     #[test]
@@ -539,5 +562,57 @@ mod tests {
         assert!(limiter.check(u64::MAX));
 
         assert_eq!(limiter.store.storage.len(), 1);
+    }
+
+    #[test]
+    fn it_does_not_fill_a_bucket_early_by_evicting_it() {
+        let time = MockTimeSource::new(0);
+        let limiter = TokenBucketRateLimiter::with_time_source(100, 0.1, time.clone());
+        let allowed = || (0..200).filter(|_| limiter.check(1)).count();
+        assert_eq!(allowed(), 100);
+
+        // Past the default eviction period, with six tokens added since
+        time.advance(61);
+        assert_eq!(allowed(), 6);
+    }
+
+    #[test]
+    fn it_answers_the_same_with_and_without_eviction() {
+        for refill_rate in [0.05, 0.3, 7.0] {
+            let time = MockTimeSource::new(0);
+            let new = || TokenBucketRateLimiter::with_time_source(5, refill_rate, time.clone());
+            let (mut evicting, mut keeping) = (new(), new());
+            evicting.set_eviction(Duration::ZERO);
+            keeping.set_eviction(Duration::MAX);
+
+            assert_same_answers(&time, 150, &evicting, &keeping);
+        }
+    }
+
+    #[test]
+    fn it_releases_a_key_once_its_bucket_is_full() {
+        let time = MockTimeSource::new(0);
+        let limiter = TokenBucketRateLimiter::with_time_source(100, 0.1, time.clone());
+        limiter.check(1);
+
+        time.advance(1001);
+        limiter.check(2);
+
+        assert_eq!(limiter.store.storage.len(), 1);
+    }
+
+    #[test]
+    fn it_gives_a_new_bucket_that_is_not_refilled_after_the_eviction_period() {
+        let time = MockTimeSource::new(0);
+        let mut limiter = TokenBucketRateLimiter::with_time_source(1, 0.0, time.clone());
+        assert_eq!(limiter.eviction_grace_secs(), 60);
+        limiter.set_eviction(Duration::from_secs(600));
+        assert!(limiter.check(1));
+
+        time.advance(600);
+        assert!(!limiter.check(1));
+
+        time.advance(601);
+        assert!(limiter.check(1));
     }
 }

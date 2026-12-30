@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const DEFAULT_EVICTION: u64 = 60 * MICROS_PER_SEC; // 1 minute
+const DEFAULT_EVICTION: Duration = Duration::from_secs(60);
 
 /// Internal per-key state for the GCRA algorithm.
 ///
@@ -143,6 +143,9 @@ impl GcraStore for InMemoryGcraStore {
 /// `check` calls, those of keys that never come back included: all of them are
 /// looked at once per grace period at most. No background jobs are required.
 ///
+/// The period is never shorter than a spent burst takes to recover, `tau * burst`: an entry
+/// evicted earlier would give its client the whole burst before it is due.
+///
 /// ## When to use
 ///
 /// This limiter is suitable when:
@@ -268,20 +271,26 @@ impl<T: TimeSource, S: GcraStore> GcraRateLimiter<T, S> {
         let emission_interval_us = tau_f.ceil() as u64;
         let burst_allowance_us = emission_interval_us.saturating_mul((burst - 1) as u64);
 
-        Self {
+        let mut limiter = Self {
             store,
             emission_interval_us,
             burst_allowance_us,
             burst,
-            eviction_grace_us: DEFAULT_EVICTION,
+            eviction_grace_us: 0,
             time_source,
-        }
+        };
+        limiter.set_eviction(DEFAULT_EVICTION);
+        limiter
     }
 
     /// Sets the eviction grace period for inactive entries.
     ///
     /// Entries that have not been accessed for longer than this duration
     /// may be removed during subsequent `check` calls.
+    ///
+    /// A period shorter than a spent burst takes to recover, `burst / rate_per_second`
+    /// seconds, is raised to that time, so that a client does not get the burst back before
+    /// it is due.
     ///
     /// # Example
     /// ```
@@ -293,7 +302,13 @@ impl<T: TimeSource, S: GcraStore> GcraRateLimiter<T, S> {
     /// ```
     #[inline]
     pub fn set_eviction(&mut self, eviction: Duration) {
-        self.eviction_grace_us = eviction.as_micros().try_into().unwrap_or(u64::MAX);
+        let eviction_us = eviction.as_micros().try_into().unwrap_or(u64::MAX);
+        // The arrival time is at most this far ahead of the last check that moved it
+        let recovery_us = self
+            .burst_allowance_us
+            .saturating_add(self.emission_interval_us);
+
+        self.eviction_grace_us = recovery_us.max(eviction_us);
     }
 
     /// Average allowed rate in requests per second.
@@ -317,7 +332,7 @@ impl<T: TimeSource, S: GcraStore> GcraRateLimiter<T, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::MockTimeSource;
+    use super::super::test_utils::{MockTimeSource, assert_same_answers};
     use super::*;
 
     #[test]
@@ -432,6 +447,45 @@ mod tests {
 
         time.advance(1000);
         assert!(limiter.check(u64::MAX));
+
+        assert_eq!(limiter.store.storage.len(), 1);
+    }
+
+    #[test]
+    fn it_does_not_give_the_burst_back_early_by_evicting_a_key() {
+        let time = MockTimeSource::new(0);
+        let limiter = GcraRateLimiter::with_time_source(0.01, 1, time.clone());
+        assert!(limiter.check(1));
+
+        // Past the default eviction period
+        time.advance(61);
+        assert!(!limiter.check(1));
+
+        time.advance(39);
+        assert!(limiter.check(1));
+    }
+
+    #[test]
+    fn it_answers_the_same_with_and_without_eviction() {
+        for rate_per_second in [0.05, 0.3, 7.0] {
+            let time = MockTimeSource::new(0);
+            let new = || GcraRateLimiter::with_time_source(rate_per_second, 5, time.clone());
+            let (mut evicting, mut keeping) = (new(), new());
+            evicting.set_eviction(Duration::ZERO);
+            keeping.set_eviction(Duration::MAX);
+
+            assert_same_answers(&time, 150, &evicting, &keeping);
+        }
+    }
+
+    #[test]
+    fn it_releases_a_key_once_its_burst_is_back() {
+        let time = MockTimeSource::new(0);
+        let limiter = GcraRateLimiter::with_time_source(0.01, 3, time.clone());
+        limiter.check(1);
+
+        time.advance(301);
+        limiter.check(2);
 
         assert_eq!(limiter.store.storage.len(), 1);
     }
