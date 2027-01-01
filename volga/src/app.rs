@@ -24,7 +24,7 @@ use tokio::{
     io,
     net::{TcpListener, TcpStream},
     signal,
-    sync::watch,
+    sync::{OwnedSemaphorePermit, watch},
 };
 
 #[cfg(unix)]
@@ -33,10 +33,7 @@ use tokio::signal::unix::{SignalKind, signal as unix_signal};
 use tokio::signal::windows;
 
 #[cfg(feature = "rate-limiting")]
-use {
-    crate::rate_limiting::GlobalRateLimiter,
-    std::{collections::HashSet, net::IpAddr},
-};
+use crate::rate_limiting::{GlobalRateLimiter, TrustedProxies};
 
 #[cfg(any(
     feature = "decompression-brotli",
@@ -179,7 +176,7 @@ pub struct App {
 
     /// Trusted proxies for rate limiting IP extraction
     #[cfg(feature = "rate-limiting")]
-    pub(super) trusted_proxies: Option<HashSet<IpAddr>>,
+    pub(super) trusted_proxies: Option<TrustedProxies>,
 
     /// Request/Middleware pipeline builder
     pub(super) pipeline: PipelineBuilder,
@@ -762,7 +759,7 @@ impl App {
     /// - `Limited(n)`: At most `n` concurrent connections are allowed.
     /// - `Unlimited`: Disables connection limiting entirely.
     ///
-    /// The connections to the port of the HTTPS redirection count towards the same limit.
+    /// Open WebSockets and connections to the HTTPS redirection port count towards the limit.
     ///
     /// # Example
     /// ```no_run
@@ -1236,11 +1233,11 @@ impl App {
             let cancellation_token = closed.child_token();
 
             tokio::spawn(async move {
-                let _permit = permit;
                 let _lingering = lingering;
                 tokio::select! {
                     _ = Self::handle_connection(
                         stream,
+                        permit,
                         instance,
                         watcher,
                         cancellation_token,
@@ -1363,6 +1360,7 @@ impl App {
     #[inline]
     async fn handle_connection(
         stream: TcpStream,
+        permit: Option<OwnedSemaphorePermit>,
         app_instance: Weak<AppEnv>,
         watcher: Watcher,
         cancellation_token: CancellationToken,
@@ -1379,7 +1377,7 @@ impl App {
 
         // A connection the server ends while the client may still be sending - a body answered
         // without being read to the end - is not closed on the response: see `LingeringStream`
-        let (stream, linger) = LingeringStream::new(stream);
+        let (stream, linger) = LingeringStream::new(stream, permit);
 
         #[cfg(not(feature = "tls"))]
         Server::new(stream, peer_addr)

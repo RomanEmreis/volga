@@ -6,6 +6,9 @@
 //! Partition keys are used by rate limiters to group requests
 //! (e.g. by client IP address or authenticated user identity).
 //!
+//! The same client has a different key in each process. A limiter whose store is shared between
+//! processes needs its own [`RateLimitKey`].
+//!
 //! # Examples
 //!
 //! ```no_run
@@ -137,10 +140,7 @@ type PartitionKeyExtractor =
 enum PartitionKey {
     /// Extracts the partition key from the client IP address.
     ///
-    /// The IP address is resolved in the following order:
-    /// 1. The standardized `Forwarded` header (RFC 7239)
-    /// 2. The legacy `X-Forwarded-For` header
-    /// 3. The peer socket address as a fallback
+    /// See [`ip`] for how the address is resolved.
     Ip,
 
     /// Extracts the partition key using a user-defined function.
@@ -190,9 +190,9 @@ impl RateLimitKeyExt for RateLimitKeySource {
 /// Uses the client IP address as a rate limiting partition key.
 ///
 /// The IP address is resolved as follows:
-/// - If `App::with_trusted_proxies(...)` is configured and the direct peer
-///   is a trusted proxy, the first untrusted hop in `Forwarded` (RFC 7239)
-///   or `X-Forwarded-For` is used, or the peer if a hop before it cannot be read.
+/// - If the direct peer is a proxy set with
+///   [`App::with_trusted_proxies`](crate::App::with_trusted_proxies), the address is read from
+///   the header that this proxy writes.
 /// - Otherwise, the peer socket address is used.
 ///
 /// Forwarded headers are **never** trusted from untrusted peers to prevent

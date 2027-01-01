@@ -46,10 +46,7 @@ use crate::http::cors::CorsRegistry;
 use crate::auth::bearer::BearerTokenService;
 
 #[cfg(feature = "rate-limiting")]
-use {
-    crate::rate_limiting::GlobalRateLimiter,
-    std::{collections::HashSet, net::IpAddr},
-};
+use crate::rate_limiting::{GlobalRateLimiter, TrustedProxies};
 
 #[cfg(feature = "static-files")]
 use super::host_env::HostEnv;
@@ -122,7 +119,7 @@ pub(crate) struct AppEnv {
 
     /// Trusted proxies for rate limiting IP extraction
     #[cfg(feature = "rate-limiting")]
-    pub(super) trusted_proxies: Option<Arc<HashSet<IpAddr>>>,
+    pub(super) trusted_proxies: Option<Arc<TrustedProxies>>,
 
     /// HSTS configuration options
     #[cfg(feature = "tls")]

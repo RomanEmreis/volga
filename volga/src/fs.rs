@@ -1,7 +1,19 @@
 //! File System tools and abstractions
 
+use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt};
 use mime::Mime;
-use std::path::Path;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    pin::pin,
+};
+use tempfile::{NamedTempFile, PathPersistError, TempPath};
+use tokio::{
+    fs::File,
+    io::{AsyncWriteExt, BufWriter},
+    task::spawn_blocking,
+};
 
 #[cfg(feature = "static-files")]
 pub mod static_files;
@@ -31,6 +43,42 @@ pub(crate) fn file_name_in_folder(name: &str) -> Option<&str> {
         (Some(Component::Normal(_)), None) => Some(name),
         _ => None,
     }
+}
+
+/// Writes `stream` to a temporary file in the folder of `path`, then moves it to `path` with
+/// `persist`. The temporary file is removed if that fails or the future is dropped.
+pub(crate) async fn save_stream(
+    stream: impl Stream<Item = io::Result<Bytes>>,
+    path: PathBuf,
+    persist: fn(TempPath, PathBuf) -> Result<(), PathPersistError>,
+) -> io::Result<()> {
+    let folder = path.parent().unwrap_or(Path::new("")).to_owned();
+    let temp_file = spawn_blocking(move || create_temp_file(&folder)).await??;
+    let (file, temp_path) = temp_file.into_parts();
+
+    let mut writer = BufWriter::new(File::from_std(file));
+    let mut stream = pin!(stream);
+    while let Some(chunk) = stream.try_next().await? {
+        writer.write_all(&chunk).await?;
+    }
+    writer.flush().await?;
+
+    spawn_blocking(move || persist(temp_path, path)).await??;
+    Ok(())
+}
+
+fn create_temp_file(folder: &Path) -> io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+
+    // `tempfile` defaults to 0600; 0666 with the umask applied is what `File::create` uses
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+        builder.permissions(Permissions::from_mode(0o666));
+    }
+
+    // The message of the original error contains the path, which must not reach the client
+    builder.tempfile_in(folder).map_err(|err| err.kind().into())
 }
 
 #[cfg(test)]

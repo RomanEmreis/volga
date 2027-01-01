@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# Unreleased
+
+## Added
+* `TrustedProxy` tells `App::with_trusted_proxies` which header a proxy writes: `TrustedProxy::x_forwarded_for(ip)` or `TrustedProxy::forwarded(ip)`. Different proxies of one chain can write different headers.
+
+## Changed
+* **Breaking:** An open WebSocket counts towards `with_max_connections` over HTTP/1.1 too. Previously it released its place after the upgrade.
+* **Breaking:** `File::save`, `Field::save` and `Multipart::save_all` answer `409 Conflict` instead of overwriting an existing file, since the name comes from the client. `save_as` still overwrites.
+* **Breaking:** `Multipart::save_all` skips fields without a file name. Previously it saved text fields as files.
+* **Breaking:** `by::ip()` reads only `X-Forwarded-For` from a trusted proxy given as an IP address. Previously `Forwarded` was preferred. For a proxy that writes `Forwarded`, use `TrustedProxy::forwarded`.
+* **Breaking:** The keys of `by::ip()`, `by::header()` and the other `by` helpers differ between processes. A limiter whose store is shared between processes, such as one in Redis, needs its own `RateLimitKey`. The limiters set up on `App` keep their state in memory and are not affected.
+* **Breaking:** An unknown key in the `[tls]` section, or in a deserialized `TlsConfig`, is an error.
+* `ValidationError` collects up to 100 failures and ignores the rest.
+* `save` and `save_as` write to a temporary file in the same folder and move it into place, so the folder must be writable. `save_as` replaces a symbolic link itself rather than its target, and does not keep the permissions of the old file. A failed write is answered with the status of its I/O error, never with `400`.
+
+## Fixed
+* A failed or interrupted upload no longer destroys the file it was to replace, and leaves no partial file.
+* The documentation of `with_trusted_proxies` claimed that it affects `ClientIp`, which always returns the address of the direct peer.
+
+## Security
+* The `[tls]` section replaced all TLS settings made in code. A section with only `cert` and `key`, or with a misspelled `client_auth`, turned off client authentication. The section now overrides only the keys it contains.
+* Behind a proxy that writes only `X-Forwarded-For`, a client could bypass a `by::ip()` limit by sending its own `Forwarded` header.
+* Rate limiter keys were computed with a public hash function, so a client could find an IPv6 address or a user name with the same key as another client and exhaust that client's limit. The hash now uses a random key per process.
+* A request with many invalid items could cause a response many times its size.
+
 # 0.17.1
 
 ## Added

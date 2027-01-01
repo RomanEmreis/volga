@@ -80,7 +80,7 @@ const DEFAULT_MAX_AGE: u64 = 31_536_000; // seconds = 1 year
 #[derive(Debug)]
 #[non_exhaustive]
 #[cfg_attr(feature = "config", derive(serde::Deserialize))]
-#[cfg_attr(feature = "config", serde(default))]
+#[cfg_attr(feature = "config", serde(default, deny_unknown_fields))]
 pub struct TlsConfig {
     /// Path to a certificate
     pub cert: PathBuf,
@@ -95,14 +95,14 @@ pub struct TlsConfig {
     pub(super) hsts_config: HstsConfig,
 
     /// Client Auth options
-    client_auth: ClientAuth,
+    pub(super) client_auth: ClientAuth,
 }
 
 /// Represents HTTPS redirection configuration options
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 #[cfg_attr(feature = "config", derive(serde::Deserialize))]
-#[cfg_attr(feature = "config", serde(default))]
+#[cfg_attr(feature = "config", serde(default, deny_unknown_fields))]
 pub struct RedirectionConfig {
     /// Specifies whether HTTPS redirection is enabled
     ///
@@ -118,7 +118,7 @@ pub struct RedirectionConfig {
 /// Represents HSTS (HTTP Strict Transport Security Protocol) configuration options
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "config", derive(serde::Deserialize))]
-#[cfg_attr(feature = "config", serde(default))]
+#[cfg_attr(feature = "config", serde(default, deny_unknown_fields))]
 pub struct HstsConfig {
     /// Specifies whether include a `preload` to HSTS header
     ///
@@ -152,7 +152,7 @@ pub struct HstsHeader {
 
 /// Represents a type of Client Auth
 #[derive(Debug, PartialEq)]
-enum ClientAuth {
+pub(super) enum ClientAuth {
     None,
     Optional(PathBuf),
     Required(PathBuf),
@@ -162,6 +162,7 @@ enum ClientAuth {
 impl<'de> serde::Deserialize<'de> for ClientAuth {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Helper {
             r#type: String,
             path: Option<PathBuf>,
