@@ -68,17 +68,16 @@ pub(crate) async fn save_stream(
 }
 
 fn create_temp_file(folder: &Path) -> io::Result<NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-
     // `tempfile` defaults to 0600; 0666 with the umask applied is what `File::create` uses
     #[cfg(unix)]
-    {
-        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-        builder.permissions(Permissions::from_mode(0o666));
-    }
+    let temp_file = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(folder);
+    #[cfg(not(unix))]
+    let temp_file = NamedTempFile::new_in(folder);
 
     // The message of the original error contains the path, which must not reach the client
-    builder.tempfile_in(folder).map_err(|err| err.kind().into())
+    temp_file.map_err(|err| err.kind().into())
 }
 
 #[cfg(test)]
