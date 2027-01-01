@@ -165,3 +165,59 @@ async fn it_reads_a_path_param_in_a_msg_handler() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+#[cfg(feature = "http1")]
+async fn it_counts_an_open_websocket_towards_the_connection_limit() {
+    use std::time::Duration;
+    use volga::{
+        Limit,
+        ws::{WebSocket, WebSocketConnection},
+    };
+
+    let server = TestServer::builder()
+        .configure(|app| app.with_max_connections(Limit::Limited(1)))
+        .setup(|app| {
+            app.map_get("/ws", |conn: WebSocketConnection| async {
+                conn.on(|mut ws: WebSocket| async move {
+                    while let Some(Ok(_)) = ws.recv::<String>().await {}
+                })
+            });
+        })
+        .build()
+        .await;
+
+    // The WebSocket stays open as long as the response is held
+    let open = || {
+        reqwest::Client::builder()
+            .http1_only()
+            .build()
+            .unwrap()
+            .get(server.url("/ws"))
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+    };
+    // The place under the limit is given back a moment after a connection closes
+    let open_when_allowed = || async {
+        for _ in 0..100 {
+            if let Ok(response) = open().await {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the connection is refused");
+    };
+
+    let socket = open_when_allowed().await;
+    assert_eq!(socket.status(), 101);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(open().await.is_err());
+
+    drop(socket);
+    assert_eq!(open_when_allowed().await.status(), 101);
+
+    server.shutdown().await;
+}

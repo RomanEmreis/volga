@@ -26,10 +26,7 @@ use crate::auth::bearer::{Bearer, BearerTokenService};
 use crate::middleware::decompress::ResolvedDecompressionLimits;
 
 #[cfg(feature = "rate-limiting")]
-use {
-    crate::rate_limiting::GlobalRateLimiter,
-    std::{collections::HashSet, net::IpAddr},
-};
+use crate::rate_limiting::{GlobalRateLimiter, TrustedProxies};
 
 #[cfg(feature = "config")]
 use crate::config::store::ConfigStore;
@@ -95,7 +92,7 @@ pub(crate) struct HttpRequestScope {
 
     /// Trusted proxy IPs for client IP extraction, `None` when not configured.
     #[cfg(feature = "rate-limiting")]
-    pub(crate) trusted_proxies: Option<Arc<HashSet<IpAddr>>>,
+    pub(crate) trusted_proxies: Option<Arc<TrustedProxies>>,
 
     /// Pre-deserialized config sections, `None` when config is not loaded.
     #[cfg(feature = "config")]

@@ -58,6 +58,13 @@ impl App {
 
     /// Configures file-based configuration via a builder closure.
     ///
+    /// The built-in sections `[server]`, `[tls]`, `[tracing]`, `[openapi]`, `[cors]` and
+    /// `[oauth]` take precedence over the settings made before this call:
+    ///
+    /// - `[server]`, `[tls]` and `[oauth.client]` override only the keys they contain.
+    /// - Each of the other sections replaces its configuration as a whole.
+    /// - An unknown key in `[tls]` or `[oauth.client]` is an error.
+    ///
     /// # Example
     /// ```no_run
     /// use volga::App;
@@ -87,6 +94,8 @@ impl App {
     }
 
     /// Sets the file-based configuration
+    ///
+    /// The built-in sections are applied as described in [`with_config`](Self::with_config).
     ///
     /// # Example
     /// ```no_run

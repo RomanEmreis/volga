@@ -232,6 +232,9 @@ pub enum ConstraintKind {
     Each(fn() -> Vec<Constraint>),
 }
 
+/// The maximum number of failures a [`ValidationError`] collects
+const MAX_ENTRIES: usize = 100;
+
 /// A single validation failure: an optional field name and a message
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -240,6 +243,8 @@ struct Entry {
 }
 
 /// A set of validation failures that responds with `400 Bad Request` by default.
+///
+/// Collects up to 100 failures and ignores the rest, which limits the size of the response.
 ///
 /// # Example
 /// ```no_run
@@ -318,7 +323,7 @@ impl ValidationError {
         field: impl Into<Cow<'static, str>>,
         message: impl Into<Cow<'static, str>>,
     ) -> &mut Self {
-        self.entries.push(Entry {
+        self.push_entry(Entry {
             field: Some(field.into()),
             message: message.into(),
         });
@@ -329,12 +334,26 @@ impl ValidationError {
     /// Adds a failure that is not bound to a specific field
     #[inline]
     pub fn push_message(&mut self, message: impl Into<Cow<'static, str>>) -> &mut Self {
-        self.entries.push(Entry {
+        self.push_entry(Entry {
             field: None,
             message: message.into(),
         });
 
         self
+    }
+
+    /// Adds `entry` unless [`MAX_ENTRIES`] are already collected
+    #[inline]
+    fn push_entry(&mut self, entry: Entry) {
+        if !self.is_full() {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Returns `true` once [`MAX_ENTRIES`] are collected
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_ENTRIES
     }
 
     /// Returns the HTTP status code this error responds with
@@ -374,6 +393,7 @@ impl ValidationError {
     pub fn merge(&mut self, other: Self) -> &mut Self {
         self.adopt_status(other.status);
         self.entries.extend(other.entries);
+        self.entries.truncate(MAX_ENTRIES);
         self
     }
 
@@ -392,8 +412,8 @@ impl ValidationError {
     #[inline]
     pub fn merge_at(&mut self, prefix: &str, other: Self) -> &mut Self {
         self.adopt_status(other.status);
-        self.entries.reserve(other.entries.len());
-        for entry in other.entries {
+        let free = MAX_ENTRIES - self.entries.len();
+        for entry in other.entries.into_iter().take(free) {
             let field = match entry.field {
                 Some(field) => format!("{prefix}.{field}"),
                 None => prefix.to_owned(),
@@ -652,6 +672,23 @@ mod tests {
             "key: key is required; payload is inconsistent"
         );
         assert!(err.into_result().is_err());
+    }
+
+    #[test]
+    fn it_collects_a_limited_number_of_failures() {
+        let mut many = ValidationError::new();
+        for _ in 0..150 {
+            many.push("field", "is required");
+        }
+        assert_eq!(many.len(), 100);
+
+        let mut merged = ValidationError::field("first", "is required");
+        merged.merge(many.clone());
+        assert_eq!(merged.len(), 100);
+
+        let mut nested = ValidationError::field("first", "is required");
+        nested.merge_at("nested", many);
+        assert_eq!(nested.len(), 100);
     }
 
     #[test]

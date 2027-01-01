@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+# 0.18.0
+
+## Added
+* `TrustedProxy` sets the header that a proxy writes: `TrustedProxy::x_forwarded_for(ip)` or `TrustedProxy::forwarded(ip)`.
+* `App::with_rate_limit_secret` sets a common secret for processes that share the store of a rate limiter.
+
+## Changed
+* **Breaking:** `File::save`, `Field::save` and `Multipart::save_all` answer `409 Conflict` if the file already exists. `save_as` still replaces it.
+* **Breaking:** `Multipart::save_all` skips fields without a file name.
+* **Breaking:** `with_trusted_proxies` reads only `X-Forwarded-For` from a proxy given as an IP address. For a proxy that writes `Forwarded`, use `TrustedProxy::forwarded`.
+* **Breaking:** The keys of the `by` helpers differ between processes unless `with_rate_limit_secret` is set.
+* **Breaking:** An unknown key in `[tls]`, or in a deserialized `TlsConfig`, is an error.
+* **Breaking:** An open WebSocket counts towards `with_max_connections` over HTTP/1.1.
+* `ValidationError` collects up to 100 failures.
+* Uploads are written to a temporary file in the same folder, which must be writable. `save_as` replaces a symbolic link itself and does not keep the permissions of the old file.
+
+## Fixed
+* A failed upload does not damage the existing file and leaves no partial one.
+* An I/O error at the end of an upload is no longer answered with `400`.
+
+## Security
+* `[tls]` overrides only the keys it contains. It replaced all TLS settings made in code, so a section without `client_auth` turned off client authentication.
+* A client could bypass a `by::ip()` limit with its own `Forwarded` header behind a proxy that writes only `X-Forwarded-For`.
+* A client could find a value with the same rate limiter key as another client and use up the limit of that client. The keys are now hashed with a secret.
+* A small request with many invalid items could cause a large response.
+
 # 0.17.1
 
 ## Added

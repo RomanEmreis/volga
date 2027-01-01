@@ -26,6 +26,10 @@ documentation of tokio and axum is the reference for tone.
 - Then the behavior as the user sees it: defaults, what happens on failure (the status a
   request is answered with, the error returned), and how the item interacts with its
   neighbors.
+- Each statement is made once, in plain words. Repetition, filler and reasoning about the change
+  itself are left out.
+- A changed doc comment still reads as one text. Reread all of it before adding to it, and rework
+  what no longer fits.
 - Every public item explains itself. The `App`, `Route` and `RouteGroup` forms of one method
   each say what they do in their own scope and carry their own example; a link to a sibling
   can add detail, never replace the text.

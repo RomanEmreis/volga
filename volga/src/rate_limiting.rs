@@ -8,14 +8,14 @@ use crate::{
     middleware::{HttpContext, Middleware, NextFn},
     routing::{Route, RouteGroup},
 };
+use siphasher::{sip::SipHasher13, sip128};
 use smallvec::SmallVec;
 use std::fmt::{self, Debug};
 use std::{
-    collections::HashSet,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::LazyLock,
 };
-use twox_hash::XxHash64;
 
 pub use by::RateLimitKeySource;
 pub use fixed_window::FixedWindow;
@@ -23,6 +23,9 @@ pub use gcra::Gcra;
 pub use key::{PolicyName, RateLimitBinding, RateLimitKey, RateLimitKeyExt};
 pub use sliding_window::SlidingWindow;
 pub use token_bucket::TokenBucket;
+pub use trusted_proxy::TrustedProxy;
+
+pub(crate) use trusted_proxy::{ForwardedHeader, TrustedProxies};
 
 pub use volga_rate_limiter::{
     FixedWindowParams, FixedWindowRateLimiter, FixedWindowStore, GcraParams, GcraRateLimiter,
@@ -36,10 +39,12 @@ mod gcra;
 mod key;
 mod sliding_window;
 mod token_bucket;
+mod trusted_proxy;
 
 const MAX_FORWARDED_IPS: usize = 16;
 const MAX_FORWARDED_HEADER_LEN: usize = 2 * 1024;
 const DEFAULT_POLICIES_COUNT: usize = 4;
+const MIN_SECRET_LEN: usize = 16;
 const RATE_LIMIT_ERROR_MSG: &str = "Rate limit exceeded. Try again later.";
 
 /// A tuple representing a named policy entry: `(policy_name, limiter)`.
@@ -77,6 +82,26 @@ pub(crate) struct GlobalRateLimiter {
     default_gcra: Option<GcraRateLimiter>,
     /// Named GCRA rate limiters
     named_gcra: SmallVec<[PolicyEntry<GcraRateLimiter>; DEFAULT_POLICIES_COUNT]>,
+
+    /// Hashes partition keys, `None` when no secret is set
+    key_hasher: Option<KeyHasher>,
+}
+
+/// Hashes partition keys with the secret of [`App::with_rate_limit_secret`]
+struct KeyHasher(SipHasher13);
+
+impl KeyHasher {
+    /// Creates a hasher whose 16-byte key is derived from a secret of any length
+    fn new(secret: &[u8]) -> Self {
+        let key = sip128::SipHasher13::new().hash(secret).as_bytes();
+        Self(SipHasher13::new_with_key(&key))
+    }
+}
+
+impl Debug for KeyHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyHasher(..)")
+    }
 }
 
 impl GlobalRateLimiter {
@@ -433,68 +458,111 @@ impl App {
         self
     }
 
-    /// Configures the list of trusted reverse proxies for client-IP resolution.
+    /// Sets the reverse proxies that are trusted to report the client's IP address.
+    ///
+    /// [`by::ip`] uses the address of the direct peer. Behind a proxy it is the address of the
+    /// proxy, and all clients share one limit. For a request from a trusted proxy, the client
+    /// address is read from the header that this proxy writes:
+    ///
+    /// - `X-Forwarded-For` for an IP address or [`TrustedProxy::x_forwarded_for`]
+    /// - `Forwarded` (RFC 7239) for [`TrustedProxy::forwarded`]
+    ///
+    /// By default, or if `proxies` is empty, both headers are ignored.
+    ///
+    /// # Address resolution
+    ///
+    /// The header is read from right to left. If an address belongs to another trusted proxy,
+    /// the next one is read from the header of that proxy. The first address that is not a
+    /// trusted proxy is the client.
+    ///
+    /// - Several lines of the same header are read as one list.
+    /// - An address may include a port: `192.0.2.1:80` or `[2001:db8::1]:80`.
+    /// - If an address cannot be parsed, for example `unknown`, the address of the direct peer
+    ///   is used.
     ///
     /// # Security
     ///
-    /// This setting is **required** for [`by::ip()`] and [`ClientIp`] to honor
-    /// `Forwarded` (RFC 7239) or `X-Forwarded-For` headers. Without it, volga
-    /// uses the direct TCP peer address and ignores forwarded headers entirely -
-    /// this prevents IP-spoofing attacks where an attacker could bypass IP-based
-    /// rate limiting by setting `X-Forwarded-For: <arbitrary>`.
-    ///
-    /// When configured, volga walks the forwarded chain **right-to-left** and
-    /// returns the first hop whose address is **not** in this list. Headers are
-    /// only consulted if the direct peer is itself a trusted proxy - forwarded
-    /// values from untrusted peers are discarded.
-    ///
-    /// The chain is read over all the lines of the header, since a proxy may add a
-    /// line of its own rather than append to the one it received. An address may
-    /// carry a port: `192.0.2.1:80` or `[2001:db8::1]:80`. A hop with no address
-    /// to read, such as `unknown`, ends the walk, and the direct peer is used: what
-    /// comes before it may have been written by the client.
-    ///
-    /// If the nearest hop of `Forwarded` has a `for`, that header is the one read,
-    /// and otherwise `X-Forwarded-For`. A proxy that writes only one of the two
-    /// has to remove the other from the requests it receives, or a client can name
-    /// any address in it.
-    ///
-    /// # When to set
-    ///
-    /// - Behind a reverse proxy (nginx, Caddy, Cloudflare, ALB) - configure
-    ///   the proxy's internal/egress IPs here.
-    /// - Direct-to-internet deployment - leave unset.
-    ///
-    /// Passing an empty iterator is equivalent to leaving it unset.
+    /// Specify the header that the proxy actually writes. Proxies usually pass other headers
+    /// through unchanged, so a client can put any address there and bypass the limit.
     ///
     /// # Example
     ///
     /// ```no_run
-    /// use std::net::{IpAddr, Ipv4Addr};
-    /// use volga::App;
+    /// use volga::{App, rate_limiting::TrustedProxy};
     ///
+    /// // Both proxies write `X-Forwarded-For`
+    /// let app = App::new()
+    ///     .with_trusted_proxies([[10, 0, 0, 1], [10, 0, 0, 2]]);
+    ///
+    /// // The proxies write different headers
     /// let app = App::new()
     ///     .with_trusted_proxies([
-    ///         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-    ///         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+    ///         TrustedProxy::x_forwarded_for([10, 0, 0, 1]),
+    ///         TrustedProxy::forwarded([10, 0, 0, 2]),
     ///     ]);
     /// ```
     ///
     /// ## See also
     ///
     /// - [`by::ip`] - rate-limiting partition by client IP
-    /// - [`ClientIp`] - extractor that uses the same resolution logic
+    /// - [`ClientIp`] - extractor of the direct peer address, not affected by this setting
     pub fn with_trusted_proxies<I, T>(mut self, proxies: I) -> Self
     where
         I: IntoIterator<Item = T>,
-        T: Into<IpAddr>,
+        T: Into<TrustedProxy>,
     {
-        let proxies: HashSet<IpAddr> = proxies.into_iter().map(Into::into).collect();
+        let proxies: TrustedProxies = proxies
+            .into_iter()
+            .map(Into::into)
+            .map(|proxy| (proxy.ip, proxy.header))
+            .collect();
         self.trusted_proxies = if proxies.is_empty() {
             None
         } else {
             Some(proxies)
         };
+        self
+    }
+
+    /// Sets the secret that the keys of [`by`] are hashed with.
+    ///
+    /// By default, the secret is random in each process, so the same client has a different key
+    /// in each of them. Set a common secret if several processes share the store of a limiter,
+    /// for example in Redis. The policies of [`App`] keep their state in memory and work without
+    /// one.
+    ///
+    /// # Security
+    ///
+    /// A client that knows the secret can find an address or a name with the same key as another
+    /// client and use up the limit of that client. Generate the secret randomly and keep it out
+    /// of the source code.
+    ///
+    /// # Panics
+    ///
+    /// If `secret` is shorter than 16 bytes.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// # fn main() -> Result<(), std::env::VarError> {
+    /// let secret = std::env::var("RATE_LIMIT_SECRET")?;
+    /// let app = App::new().with_rate_limit_secret(secret);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ## See also
+    ///
+    /// - [`RateLimitKey::extract`] - the key of a request, for a limiter of your own
+    pub fn with_rate_limit_secret(mut self, secret: impl AsRef<[u8]>) -> Self {
+        let secret = secret.as_ref();
+        assert!(
+            secret.len() >= MIN_SECRET_LEN,
+            "the rate limit secret must be at least {MIN_SECRET_LEN} bytes long"
+        );
+        self.rate_limiter.get_or_insert_default().key_hasher = Some(KeyHasher::new(secret));
         self
     }
 
@@ -1296,23 +1364,36 @@ async fn check_gcra(ctx: HttpContext, binding: RateLimitBinding, next: NextFn) -
 #[inline]
 fn extract_partition_key_from_ip(req: &HttpRequest) -> Result<u64, Error> {
     let ip = req.extract::<ClientIp>()?;
-    let client_ip = extract_client_ip(req, ip.into_inner());
-    Ok(stable_hash(&client_ip))
+    Ok(ip_key(req, extract_client_ip(req, ip.into_inner())))
 }
 
 #[inline]
-fn stable_hash<T: Hash + ?Sized>(value: &T) -> u64 {
-    let mut hasher = XxHash64::with_seed(0);
-    value.hash(&mut hasher);
-    hasher.finish()
+fn ip_key(req: &HttpRequest, ip: IpAddr) -> u64 {
+    match ip {
+        IpAddr::V4(ip) => partition_key(req, &ip.octets()),
+        IpAddr::V6(ip) => partition_key(req, &ip.octets()),
+    }
 }
 
-/// The address of the client: the first hop that is not a trusted proxy, going from the peer
-/// back to whoever sent the request first.
+/// Hashes `value` with the secret of the app, or with a random one of the process if none is
+/// set, so that a client cannot find a value with the same key as another client.
 ///
-/// Every hop is named by the one after it, so an address can be relied on only while all the
-/// hops after it are trusted. The walk therefore ends at the first hop it cannot read, and the
-/// peer stands for the client then: what is further back may be the client's own words.
+/// Takes bytes because the `Hash` of a type can differ between platforms and Rust versions.
+#[inline]
+fn partition_key(req: &HttpRequest, value: &[u8]) -> u64 {
+    static RANDOM: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+    let limiter = req.scope().and_then(|scope| scope.rate_limiter.as_ref());
+    match limiter.and_then(|limiter| limiter.key_hasher.as_ref()) {
+        Some(KeyHasher(hasher)) => hasher.hash(value),
+        None => RANDOM.hash_one(value),
+    }
+}
+
+/// Resolves the client address: the first hop that is not a trusted proxy.
+///
+/// Each hop is read from the header of the proxy after it. If a hop is missing or cannot be
+/// read, returns the peer: the hops before it may be forged by the client.
 fn extract_client_ip(req: &HttpRequest, remote_addr: SocketAddr) -> IpAddr {
     let peer = remote_addr.ip();
 
@@ -1320,38 +1401,23 @@ fn extract_client_ip(req: &HttpRequest, remote_addr: SocketAddr) -> IpAddr {
         return peer;
     };
 
-    // Don't trust headers unless the direct peer is trusted
-    if !trusted.contains(&peer) {
-        return peer;
-    }
-
     let headers = req.headers();
-    // `Forwarded` counts if the nearest proxy says there whom it forwards for: one that writes
-    // only `proto` or `host` there can still name the client in `X-Forwarded-For`
-    let names_client = hops(headers, FORWARDED)
-        .next()
-        .is_some_and(|hop| hop.is_none_or(|hop| forwarded_for(hop).is_some()));
+    let mut forwarded = hops(headers, FORWARDED).map(|hop| parse_hop(forwarded_for(hop?)?));
+    let mut x_forwarded_for = hops(headers, X_FORWARDED_FOR).map(|hop| parse_hop(hop?));
 
-    if names_client {
-        let hops = hops(headers, FORWARDED).map(|hop| parse_hop(forwarded_for(hop?)?));
-        first_untrusted(hops, trusted)
-    } else {
-        let hops = hops(headers, X_FORWARDED_FOR).map(|hop| parse_hop(hop?));
-        first_untrusted(hops, trusted)
+    let mut ip = peer;
+    for _ in 0..=MAX_FORWARDED_IPS {
+        let hop = match trusted.get(&ip) {
+            Some(ForwardedHeader::Forwarded) => forwarded.next(),
+            Some(ForwardedHeader::XForwardedFor) => x_forwarded_for.next(),
+            None => return ip,
+        };
+        let Some(hop) = hop.flatten() else {
+            break;
+        };
+        ip = hop;
     }
-    .unwrap_or(peer)
-}
-
-/// The first of the `hops` that is not a trusted proxy, unless there is one before it that
-/// could not be read
-#[inline]
-fn first_untrusted(
-    hops: impl Iterator<Item = Option<IpAddr>>,
-    trusted: &HashSet<IpAddr>,
-) -> Option<IpAddr> {
-    hops.take(MAX_FORWARDED_IPS)
-        .map_while(|hop| hop)
-        .find(|ip| !trusted.contains(ip))
+    peer
 }
 
 /// The elements of a list header from the last one to the first, `None` for a line that cannot
@@ -1435,9 +1501,16 @@ mod tests {
         )
     }
 
+    fn create_request_with_forwarded_proxy() -> HttpRequest {
+        create_request_with_specific_trusted_proxy_chain(
+            IpAddr::V4(127_u32.into()),
+            [TrustedProxy::forwarded(Ipv4Addr::from(127))],
+        )
+    }
+
     fn create_request_with_specific_trusted_proxy_chain(
         peer: IpAddr,
-        trusted_proxies: impl IntoIterator<Item = IpAddr>,
+        trusted_proxies: impl IntoIterator<Item = impl Into<TrustedProxy>>,
     ) -> HttpRequest {
         use crate::http::request_scope::HttpRequestScope;
 
@@ -1446,7 +1519,11 @@ mod tests {
             .unwrap()
             .into_parts();
 
-        let trusted: HashSet<IpAddr> = trusted_proxies.into_iter().collect();
+        let trusted: TrustedProxies = trusted_proxies
+            .into_iter()
+            .map(Into::into)
+            .map(|proxy| (proxy.ip, proxy.header))
+            .collect();
         HttpRequest::from_parts(parts, body).with_scope(HttpRequestScope {
             client_ip: ClientIp(SocketAddr::new(peer, 8080)),
             trusted_proxies: Some(Arc::new(trusted)),
@@ -1460,12 +1537,12 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
     fn it_extracts_forwarded_ip() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         req.headers_mut().insert(
             HeaderName::from_static("forwarded"),
             "for=192.168.1.1".parse().unwrap(),
@@ -1473,7 +1550,7 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1486,24 +1563,45 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
-    fn it_extracts_prioritized_forwarded_ip() {
+    fn it_ignores_the_header_that_the_proxy_does_not_write() {
+        let forged = ("forwarded", "for=6.6.6.6");
         let mut req = create_request_with_trusted_proxy();
-        req.headers_mut().insert(
-            HeaderName::from_static("forwarded"),
-            "for=10.24.1.101".parse().unwrap(),
-        );
-        req.headers_mut().insert(
-            HeaderName::from_static("x-forwarded-for"),
-            "192.168.1.1".parse().unwrap(),
-        );
+        req.headers_mut()
+            .insert(forged.0, forged.1.parse().unwrap());
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(10, 24, 1, 101))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
+        assert_eq!(
+            client_ip_from(&[("x-forwarded-for", "192.0.2.1"), forged]),
+            IpAddr::from([192, 0, 2, 1])
+        );
+    }
+
+    #[test]
+    fn it_reads_each_hop_from_the_header_of_its_proxy() {
+        let peer = IpAddr::from([10, 0, 0, 3]);
+        let mut req = create_request_with_specific_trusted_proxy_chain(
+            peer,
+            [
+                TrustedProxy::x_forwarded_for(peer),
+                TrustedProxy::forwarded([10, 0, 0, 2]),
+            ],
+        );
+        for (name, value) in [
+            ("x-forwarded-for", "6.6.6.6, 10.0.0.2"),
+            ("forwarded", "for=6.6.6.6, for=192.0.2.1"),
+        ] {
+            req.headers_mut().insert(name, value.parse().unwrap());
+        }
+
+        let ip = extract_client_ip(&req, SocketAddr::new(peer, 8080));
+
+        assert_eq!(ip, IpAddr::from([192, 0, 2, 1]));
     }
 
     #[test]
@@ -1516,67 +1614,67 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
     fn it_extracts_forwarded_ip_with_quotes() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         req.headers_mut().insert(
             HeaderName::from_static("forwarded"),
             r#"for="192.168.1.1""#.parse().unwrap(),
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
     fn it_extracts_forwarded_ipv6_in_brackets() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         req.headers_mut().insert(
             HeaderName::from_static("forwarded"),
             r#"for="[2001:db8::1]""#.parse().unwrap(),
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&"2001:db8::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(key, ip_key(&req, "2001:db8::1".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
     fn it_extracts_forwarded_ip_ignoring_port() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         req.headers_mut().insert(
             HeaderName::from_static("forwarded"),
             "for=192.168.1.1:1234".parse().unwrap(),
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
     fn it_extracts_forwarded_ipv6_with_port() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         req.headers_mut().insert(
             HeaderName::from_static("forwarded"),
             r#"for="[2001:db8::1]:8443""#.parse().unwrap(),
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&"2001:db8::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(key, ip_key(&req, "2001:db8::1".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
     fn it_extracts_forwarded_from_multiple_entries_preferring_nearest_tail() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         req.headers_mut().insert(
             HeaderName::from_static("forwarded"),
             "for=10.0.0.1, for=192.168.1.1".parse().unwrap(),
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1588,7 +1686,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1600,16 +1698,20 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     /// Reads the address of the client from the given header lines, behind the trusted proxies
-    /// `10.0.0.3`, which is the peer, and `10.0.0.2`
+    /// `10.0.0.3`, which is the peer, and `10.0.0.2`. They write the header of the first line.
     fn client_ip_from(lines: &[(&'static str, &str)]) -> IpAddr {
         let peer = "10.0.0.3".parse().unwrap();
+        let proxy: fn(IpAddr) -> TrustedProxy = match lines[0].0 {
+            "forwarded" => TrustedProxy::forwarded,
+            _ => TrustedProxy::x_forwarded_for,
+        };
         let mut req = create_request_with_specific_trusted_proxy_chain(
             peer,
-            ["10.0.0.2".parse().unwrap(), peer],
+            [proxy([10, 0, 0, 2].into()), proxy(peer)],
         );
         for (name, value) in lines {
             req.headers_mut()
@@ -1687,8 +1789,6 @@ mod tests {
             // Whom the second proxy has received the request from is not known
             &[("forwarded", "for=6.6.6.6, proto=https, for=10.0.0.2")],
             &[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", &huge)],
-            // The nearest proxy names no address in `Forwarded`, and does not vouch for
-            // the other header
             &[("forwarded", "for=unknown"), ("x-forwarded-for", "6.6.6.6")],
         ] {
             assert_eq!(client_ip_from(lines), peer, "{:.80}", format!("{lines:?}"));
@@ -1707,7 +1807,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1726,15 +1826,6 @@ mod tests {
     }
 
     #[test]
-    fn it_reads_xff_when_the_nearest_hop_of_forwarded_has_no_for() {
-        for forwarded in ["proto=https", "for=6.6.6.6, proto=https;host=example.com"] {
-            let ip = client_ip_from(&[("forwarded", forwarded), ("x-forwarded-for", "192.0.2.1")]);
-
-            assert_eq!(ip, IpAddr::from([192, 0, 2, 1]), "{forwarded}");
-        }
-    }
-
-    #[test]
     fn it_ignores_xff_when_proxy_is_untrusted() {
         let mut req = create_request();
         req.headers_mut().insert(
@@ -1743,14 +1834,14 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
     fn it_selects_first_untrusted_before_trusted_proxies_from_xff_chain() {
         let mut req = create_request_with_specific_trusted_proxy_chain(
             /* peer */ "10.0.0.3".parse().unwrap(),
-            /* trusted */ ["10.0.0.2".parse().unwrap(), "10.0.0.3".parse().unwrap()],
+            /* trusted */ [[10, 0, 0, 2], [10, 0, 0, 3]],
         );
 
         req.headers_mut().insert(
@@ -1759,18 +1850,18 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
     fn it_falls_back_when_forwarded_header_is_too_long() {
-        let mut req = create_request_with_trusted_proxy();
+        let mut req = create_request_with_forwarded_proxy();
         let huge = "for=192.168.1.1;proto=https,".repeat(10_000);
         req.headers_mut()
             .insert(HeaderName::from_static("forwarded"), huge.parse().unwrap());
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1789,13 +1880,65 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
-    fn it_tests_stable_hash() {
-        let key = stable_hash(&IpAddr::V4(127_u32.into()));
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+    fn it_hashes_keys_with_a_random_secret_by_default() {
+        use std::hash::{BuildHasherDefault, DefaultHasher};
+
+        let req = create_request();
+        let unkeyed = BuildHasherDefault::<DefaultHasher>::default();
+
+        assert_eq!(
+            partition_key(&req, b"client"),
+            partition_key(&req, b"client")
+        );
+        assert_ne!(
+            partition_key(&req, b"client"),
+            unkeyed.hash_one(b"client".as_slice())
+        );
+    }
+
+    fn create_request_with_secret(secret: &str) -> HttpRequest {
+        use crate::http::request_scope::HttpRequestScope;
+
+        let app = App::new().with_rate_limit_secret(secret);
+        create_request().with_scope(HttpRequestScope {
+            rate_limiter: app.rate_limiter.map(Arc::new),
+            ..HttpRequestScope::default()
+        })
+    }
+
+    #[test]
+    fn it_hashes_keys_with_the_secret_of_the_app() {
+        let req = create_request_with_secret("0123456789abcdef");
+        let other = create_request_with_secret("0123456789abcdeF");
+
+        // Instances of different versions share a store, so these values must not change
+        assert_eq!(
+            ip_key(&req, [192, 0, 2, 1].into()),
+            4_223_974_761_104_980_826
+        );
+        assert_eq!(partition_key(&req, b"client"), 9_899_948_723_825_872_930);
+
+        assert_ne!(
+            partition_key(&req, b"client"),
+            partition_key(&other, b"client")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at least 16 bytes")]
+    fn it_refuses_a_short_secret() {
+        let _ = App::new().with_rate_limit_secret("0123456789abcde");
+    }
+
+    #[test]
+    fn it_does_not_print_the_secret() {
+        let app = App::new().with_rate_limit_secret("0123456789abcdef");
+
+        assert!(format!("{app:?}").contains("KeyHasher(..)"));
     }
 
     #[test]

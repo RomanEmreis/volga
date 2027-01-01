@@ -1,14 +1,19 @@
 //! Multipart field - represents a single part of an incoming multipart stream.
 
 use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt};
 use std::{
+    io,
     ops::{Deref, DerefMut},
     path::Path,
 };
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tempfile::TempPath;
 
 use super::error::MultipartError;
-use crate::error::Error;
+use crate::{
+    error::Error,
+    fs::{file_name_in_folder, save_stream},
+};
 
 /// Represents a single field in a multipart stream
 ///
@@ -47,12 +52,16 @@ impl Field {
         self.0.chunk().await.map_err(MultipartError::read_error)
     }
 
-    /// Asynchronously writes a multipart field as a file stream to disk with a name taken from `CONTENT_DISPOSITION` header
+    /// Saves the field to the `path` folder under its file name, or under the field name if it
+    /// has none.
     ///
-    /// The file goes into the `path` folder whatever the name: only what follows its last
-    /// `/` or `\` is used, so `../../etc/passwd` is saved as `passwd`. A name with nothing
-    /// usable left, such as `..` or one ending in a separator, is answered with
-    /// `400 Bad Request`, as a missing one is.
+    /// Only the part of the name after the last `/` or `\` is used: `../../etc/passwd` is saved
+    /// as `passwd`. An existing file is not overwritten.
+    ///
+    /// # Errors
+    /// - `400 Bad Request`: the name is missing or not a valid file name, such as `..`.
+    /// - `409 Conflict`: the folder already has a file with this name.
+    /// - `413 Payload Too Large`: the body exceeds the limit. Nothing is saved.
     ///
     /// # Example
     /// ```no_run
@@ -68,13 +77,18 @@ impl Field {
     #[inline]
     pub async fn save(self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
         let file_name = self.try_get_file_name()?;
-        let file_name =
-            crate::fs::file_name_in_folder(file_name).ok_or(MultipartError::invalid_file_name())?;
+        let file_name = file_name_in_folder(file_name).ok_or(MultipartError::invalid_file_name())?;
         let file_path = path.as_ref().join(file_name);
-        self.save_as(file_path).await
+        save_stream(self.into_stream(), file_path, TempPath::persist_noclobber).await
     }
 
-    /// Asynchronously writes a multipart field as a file stream to disk with a provided name in `file_path`
+    /// Saves the field to `path`, replacing an existing file.
+    ///
+    /// The data is written to a temporary file in the same folder, which is then moved to
+    /// `path`. If the upload fails, the existing file is left unchanged.
+    ///
+    /// # Errors
+    /// - `413 Payload Too Large`: the body exceeds the limit.
     ///
     /// # Example
     /// ```no_run
@@ -92,13 +106,13 @@ impl Field {
     /// }
     /// ```
     #[inline]
-    pub async fn save_as(mut self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
-        let file = tokio::fs::File::create(path).await?;
-        let mut writer = BufWriter::new(file);
-        while let Some(ref chunk) = self.chunk().await? {
-            writer.write_all(chunk).await?
-        }
-        writer.flush().await
+    pub async fn save_as(self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
+        let path = path.as_ref().to_owned();
+        save_stream(self.into_stream(), path, TempPath::persist).await
+    }
+
+    fn into_stream(self) -> impl Stream<Item = io::Result<Bytes>> {
+        self.0.map_err(|err| MultipartError::read_error(err).into())
     }
 }
 

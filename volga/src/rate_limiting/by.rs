@@ -6,6 +6,10 @@
 //! Partition keys are used by rate limiters to group requests
 //! (e.g. by client IP address or authenticated user identity).
 //!
+//! The keys are hashed with a secret that is random in each process. If several processes share
+//! the store of a limiter, set a common one with
+//! [`App::with_rate_limit_secret`](crate::App::with_rate_limit_secret).
+//!
 //! # Examples
 //!
 //! ```no_run
@@ -20,7 +24,7 @@
 
 use super::{
     PolicyName, RateLimitBinding, RateLimitKey, RateLimitKeyExt, extract_partition_key_from_ip,
-    stable_hash,
+    partition_key,
 };
 use crate::{
     HttpRequest,
@@ -137,10 +141,7 @@ type PartitionKeyExtractor =
 enum PartitionKey {
     /// Extracts the partition key from the client IP address.
     ///
-    /// The IP address is resolved in the following order:
-    /// 1. The standardized `Forwarded` header (RFC 7239)
-    /// 2. The legacy `X-Forwarded-For` header
-    /// 3. The peer socket address as a fallback
+    /// See [`ip`] for how the address is resolved.
     Ip,
 
     /// Extracts the partition key using a user-defined function.
@@ -190,9 +191,9 @@ impl RateLimitKeyExt for RateLimitKeySource {
 /// Uses the client IP address as a rate limiting partition key.
 ///
 /// The IP address is resolved as follows:
-/// - If `App::with_trusted_proxies(...)` is configured and the direct peer
-///   is a trusted proxy, the first untrusted hop in `Forwarded` (RFC 7239)
-///   or `X-Forwarded-For` is used, or the peer if a hop before it cannot be read.
+/// - If the direct peer is a proxy set with
+///   [`App::with_trusted_proxies`](crate::App::with_trusted_proxies), the address is read from
+///   the header that this proxy writes.
 /// - Otherwise, the peer socket address is used.
 ///
 /// Forwarded headers are **never** trusted from untrusted peers to prevent
@@ -241,7 +242,7 @@ pub fn header(name: &'static str) -> RateLimitKeySource {
 
         let value = value.to_str().map_err(Error::from)?;
 
-        Ok(stable_hash(value))
+        Ok(partition_key(req, value.as_bytes()))
     }));
 
     RateLimitKeySource { inner: key }
@@ -270,7 +271,7 @@ pub fn query(name: &'static str) -> RateLimitKeySource {
             .query_arg(name)
             .ok_or_else(|| Error::client_error(format!("Query parameter {name} not found",)))?;
 
-        Ok(stable_hash(value))
+        Ok(partition_key(req, value.as_bytes()))
     }));
 
     RateLimitKeySource { inner: key }
@@ -299,7 +300,7 @@ pub fn path(name: &'static str) -> RateLimitKeySource {
             .find_map(|(k, v)| if k == name { Some(v) } else { None })
             .ok_or_else(|| Error::client_error(format!("Path parameter {name} not found",)))?;
 
-        Ok(stable_hash(value))
+        Ok(partition_key(req, value.as_bytes()))
     }));
 
     RateLimitKeySource { inner: key }
@@ -329,7 +330,7 @@ pub fn cookie(name: &'static str) -> RateLimitKeySource {
             .get(name)
             .ok_or_else(|| Error::client_error(format!("Cookie {name} not found",)))?;
 
-        Ok(stable_hash(cookie.value()))
+        Ok(partition_key(req, cookie.value().as_bytes()))
     }));
 
     RateLimitKeySource { inner: key }
@@ -386,7 +387,7 @@ where
     let key = PartitionKey::Custom(Arc::new(move |req| {
         let auth = req.extract::<Authenticated<C>>()?;
         let key = f(auth.claims());
-        Ok(stable_hash(key))
+        Ok(partition_key(req, key.as_bytes()))
     }));
 
     RateLimitKeySource { inner: key }

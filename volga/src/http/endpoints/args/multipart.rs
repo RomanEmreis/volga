@@ -121,11 +121,18 @@ impl MultipartSubtype {
 }
 
 impl Multipart {
-    /// Asynchronously writes incoming multipart files to disk.
-    /// Errors if called on an outgoing multipart.
+    /// Saves the files of an incoming multipart to the `path` folder.
+    ///
+    /// Each file is saved with [`Field::save`]. Fields without a file name are skipped.
+    ///
+    /// # Errors
+    /// Stops at the first file that fails; the files saved before it are kept. Fails if called
+    /// on an outgoing multipart.
     pub async fn save_all(mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         while let Some(field) = self.next_field().await? {
-            field.save(&path).await?;
+            if field.file_name().is_some() {
+                field.save(&path).await?;
+            }
         }
         Ok(())
     }
@@ -544,6 +551,34 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn it_does_not_overwrite_a_file_with_the_name_from_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+
+        first_field("a.txt").await.save(dir.path()).await.unwrap();
+        let err = first_field("a.txt")
+            .await
+            .save(dir.path())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(crate::error::Error::from(err).status(), 409);
+    }
+
+    #[tokio::test]
+    async fn it_skips_fields_without_a_file_name_when_saving_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parts, body) = create_multipart_req().into_parts();
+        let multipart = Multipart::from_payload(Payload::Full(&parts, body))
+            .await
+            .unwrap();
+
+        multipart.save_all(dir.path()).await.unwrap();
+
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

@@ -1,8 +1,8 @@
 # Code style
 
-The rules for Rust code in this repository: formatting, lints, error handling, async code,
-dependencies and the characters that code and docs are written in. Naming a builder method has
-rules of its own, in [Naming](../design/naming.md); doc comments are in
+The rules for Rust code in this repository: formatting, lints, error handling, comments, async
+code, dependencies and the characters that code and docs are written in. Naming a builder method
+has rules of its own, in [Naming](../design/naming.md); doc comments are in
 [Documentation](documentation.md).
 
 ## Formatting and lints
@@ -24,11 +24,23 @@ rules of its own, in [Naming](../design/naming.md); doc comments are in
   becomes an `Error` through `IntoError`; see [Errors](../design/errors.md#intoerror-one-trait-for-an-error-type).
 - **Borrow before you clone.** A `.clone()` that only satisfies the borrow checker is a smell.
   Take `&str`, `&[T]` and `&Path` rather than `&String`, `&Vec<T>` and `&PathBuf`.
+- **Reuse before you write.** Look for a solution in `std`, `tokio` and the crates the workspace
+  already depends on, and follow the pattern of the neighboring code. A fix changes only what it
+  has to.
+- **Names follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html).**
+  A name says what the function does. `is_*` and `has_*` take `&self`, return `bool` and change
+  nothing.
 - **Prefer iterators** to index loops, and collect only at a boundary.
 - **Make illegal states unrepresentable** with enums and newtypes, rather than with checks.
 - **Mark `#[must_use]`** a function whose result should not be dropped silently.
 - **Interior mutability** (`RefCell`, `Mutex`) only where ownership cannot be restructured.
 - On the request path, a change keeps to the rules in [Hot path](../design/hot-path.md).
+
+## Comments
+
+A comment says what the code cannot: a constraint, a reason, a consequence. It does not repeat the
+code or retell how the solution was found, and it is written as plainly as the
+[doc comments](documentation.md#doc-comments).
 
 ## Async
 

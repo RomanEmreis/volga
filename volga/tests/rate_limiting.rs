@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use volga::rate_limiting::{FixedWindow, Gcra, SlidingWindow, TokenBucket, by};
+use volga::HttpRequest;
+use volga::rate_limiting::{FixedWindow, Gcra, RateLimitKey, SlidingWindow, TokenBucket, by};
 use volga::test::TestServer;
 
 const RATE_LIMIT_MESSAGE: &str = "Rate limit exceeded. Try again later.";
@@ -525,4 +526,29 @@ async fn it_rate_limits_by_header_gcra_for_route_group() {
     assert_eq!(response.text().await.unwrap(), "ok");
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn it_gives_a_client_the_same_key_under_the_same_secret() {
+    async fn key(secret: &'static str) -> String {
+        let server = TestServer::builder()
+            .configure(move |app| app.with_rate_limit_secret(secret))
+            .setup(|app| {
+                app.map_get("/key", |req: HttpRequest| async move {
+                    by::ip().extract(&req).map(|key| key.to_string())
+                });
+            })
+            .build()
+            .await;
+
+        let response = server.client().get(server.url("/key")).send().await;
+        let key = response.unwrap().text().await.unwrap();
+        server.shutdown().await;
+        key
+    }
+
+    let first = key("0123456789abcdef").await;
+
+    assert_eq!(first, key("0123456789abcdef").await);
+    assert_ne!(first, key("fedcba9876543210").await);
 }

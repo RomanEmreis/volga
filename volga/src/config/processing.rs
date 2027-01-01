@@ -17,7 +17,8 @@ impl App {
     ///
     /// Precedence:
     /// - Built-in section missing from file -> no change to `App` fields.
-    /// - Built-in section present and valid -> applied (**overrides** prior builder calls).
+    /// - Built-in section present and valid -> applied (**overrides** prior builder calls;
+    ///   `[server]`, `[tls]` and `[oauth.client]` only in the keys they contain).
     /// - Built-in section present but invalid -> startup error.
     pub(crate) fn process_config(mut self, builder: ConfigBuilder) -> Result<Self, io::Error> {
         if builder.reload_interval.is_some() && builder.file_path.is_none() {
@@ -128,10 +129,42 @@ impl App {
     /// Applies the `[tls]` section from the parsed config value.
     #[cfg(feature = "tls")]
     fn apply_tls_section(mut self, value: &Value) -> Result<Self, io::Error> {
-        if let Some(tls_cfg) = parse_section::<crate::tls::TlsConfig>(value, "tls")? {
-            self = self.set_tls(tls_cfg);
+        use crate::tls::{ClientAuth, HstsConfig, RedirectionConfig};
+        use std::path::PathBuf;
+
+        // unknown keys are rejected: a typo in `client_auth` must not
+        // turn client authentication off
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TlsSection {
+            cert: Option<PathBuf>,
+            key: Option<PathBuf>,
+            https_redirection_config: Option<RedirectionConfig>,
+            hsts_config: Option<HstsConfig>,
+            client_auth: Option<ClientAuth>,
         }
-        Ok(self)
+
+        let Some(s) = parse_section::<TlsSection>(value, "tls")? else {
+            return Ok(self);
+        };
+
+        let mut tls = self.tls_config.take().unwrap_or_default();
+        if let Some(cert) = s.cert {
+            tls.cert = cert;
+        }
+        if let Some(key) = s.key {
+            tls.key = key;
+        }
+        if let Some(redirection) = s.https_redirection_config {
+            tls.https_redirection_config = redirection;
+        }
+        if let Some(hsts) = s.hsts_config {
+            tls.hsts_config = hsts;
+        }
+        if let Some(client_auth) = s.client_auth {
+            tls.client_auth = client_auth;
+        }
+        Ok(self.set_tls(tls))
     }
 
     /// Applies the `[tracing]` section from the parsed config value.
@@ -614,6 +647,39 @@ mod tests {
         assert!(config.ui_enabled());
         assert_eq!(config.ui_kind(), crate::openapi::OpenApiUi::Scalar);
         assert_eq!(config.ui_assets_url(), Some("/assets/scalar"));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_section_merges_with_builder_calls() {
+        use crate::tls::ClientAuth;
+
+        let file = write_toml("[tls]\ncert = \"file.pem\"\n");
+        let path = file.path().to_str().unwrap().to_owned();
+
+        let app = App::new()
+            .with_tls(|tls| {
+                tls.with_cert_path("code.pem")
+                    .with_key_path("code.key")
+                    .with_required_client_auth("ca.pem")
+                    .with_https_redirection()
+            })
+            .with_config(|cfg| cfg.with_file(&path));
+
+        let tls = app.tls_config.unwrap();
+        assert_eq!(tls.cert.to_str(), Some("file.pem"));
+        assert_eq!(tls.key.to_str(), Some("code.key"));
+        assert_eq!(tls.client_auth, ClientAuth::Required("ca.pem".into()));
+        assert!(tls.https_redirection_config.enabled);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    #[should_panic(expected = "unknown field `client_auht`")]
+    fn unknown_tls_key_panics_at_startup() {
+        let file = write_toml("[tls.client_auht]\ntype = \"Required\"\npath = \"ca.pem\"\n");
+        let path = file.path().to_str().unwrap().to_owned();
+        App::new().with_config(|cfg| cfg.with_file(&path));
     }
 
     #[cfg(feature = "middleware")]

@@ -2,7 +2,7 @@
 A fast, explicit web framework for Rust, built on [Tokio](https://tokio.rs/) and
 [hyper](https://hyper.rs/).
 
-[![latest](https://img.shields.io/badge/latest-0.17.1-blue)](https://crates.io/crates/volga)
+[![latest](https://img.shields.io/badge/latest-0.18.0-blue)](https://crates.io/crates/volga)
 [![latest](https://img.shields.io/badge/rustc-1.90+-964B00)](https://releases.rs/docs/1.90.0/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-violet.svg)](https://github.com/RomanEmreis/volga/blob/main/LICENSE)
 [![Build](https://github.com/RomanEmreis/volga/actions/workflows/rust.yml/badge.svg)](https://github.com/RomanEmreis/volga/actions/workflows/rust.yml)
@@ -15,7 +15,7 @@ A fast, explicit web framework for Rust, built on [Tokio](https://tokio.rs/) and
 ## Getting Started
 ```toml
 [dependencies]
-volga = "0.17.1"
+volga = "0.18.0"
 tokio = { version = "1", features = ["full"] }
 ```
 ```rust

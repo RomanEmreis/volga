@@ -111,7 +111,8 @@ where
     }
 }
 
-/// Runs a nested [`Validate`] over every element, merging failures under `field[index]`
+/// Runs a nested [`Validate`] over every element, merging failures under `field[index]`.
+/// Stops once `errors` is full.
 #[inline]
 pub fn nested_each<'a, T, I>(errors: &mut ValidationError, field: &str, values: I)
 where
@@ -119,6 +120,9 @@ where
     I: IntoIterator<Item = &'a T>,
 {
     for (index, value) in values.into_iter().enumerate() {
+        if errors.is_full() {
+            break;
+        }
         if let Err(err) = value.validate() {
             errors.merge_at(&format!("{field}[{index}]"), err);
         }
@@ -143,6 +147,19 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn it_stops_at_the_limit_of_failures() {
+        let values = std::iter::repeat_with(|| Inner { key: String::new() }).take(150);
+        let values: Vec<_> = values.collect();
+        let mut errors = ValidationError::new();
+
+        nested_each(&mut errors, "items", &values);
+
+        assert_eq!(errors.len(), 100);
+        let last = errors.entries().last().unwrap();
+        assert_eq!(last, (Some("items[99].key"), "key is required"));
     }
 
     #[test]

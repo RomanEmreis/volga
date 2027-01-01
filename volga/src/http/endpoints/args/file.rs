@@ -1,16 +1,19 @@
 //! Extractors for file stream
 
 use crate::{
-    ByteStream, error::Error, fs::file_name_in_folder, headers::CONTENT_DISPOSITION,
+    ByteStream,
+    error::Error,
+    fs::{file_name_in_folder, save_stream},
+    headers::CONTENT_DISPOSITION,
     headers::content_disposition::parse_filename,
 };
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use futures_util::future::{Ready, ok};
-use futures_util::{TryFutureExt, TryStreamExt};
 use http_body_util::BodyExt;
 use hyper::body::Body;
-use std::{borrow::Cow, path::Path};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use std::{borrow::Cow, io, path::Path};
+use tempfile::TempPath;
 
 use crate::http::{
     HttpBody,
@@ -58,12 +61,16 @@ impl<B: Body<Data = Bytes, Error = Error> + Unpin> FileStream<B> {
         self.name.as_deref()
     }
 
-    /// Asynchronously writes a file stream to disk with a name taken from [`CONTENT_DISPOSITION`] header
+    /// Saves the file to the `path` folder under the name from the [`CONTENT_DISPOSITION`]
+    /// header.
     ///
-    /// The file goes into the `path` folder whatever the name: only what follows its last
-    /// `/` or `\` is used, so `../../etc/passwd` is saved as `passwd`. A name with nothing
-    /// usable left, such as `..` or one ending in a separator, is answered with
-    /// `400 Bad Request`, as a missing one is.
+    /// Only the part of the name after the last `/` or `\` is used: `../../etc/passwd` is saved
+    /// as `passwd`. An existing file is not overwritten.
+    ///
+    /// # Errors
+    /// - `400 Bad Request`: the name is missing or not a valid file name, such as `..`.
+    /// - `409 Conflict`: the folder already has a file with this name.
+    /// - `413 Payload Too Large`: the body exceeds the limit. Nothing is saved.
     ///
     /// # Example
     /// ```no_run
@@ -80,11 +87,18 @@ impl<B: Body<Data = Bytes, Error = Error> + Unpin> FileStream<B> {
         let file_name = self.name().ok_or(FileStreamError::missing_name())?;
         let file_name = file_name_in_folder(file_name).ok_or(FileStreamError::invalid_name())?;
         let file_path = path.as_ref().join(file_name);
+        let stream = self.into_stream().map_err(io::Error::from);
 
-        self.save_as(file_path).await
+        Ok(save_stream(stream, file_path, TempPath::persist_noclobber).await?)
     }
 
-    /// Asynchronously writes a file stream to disk with a provided name in `file_path`
+    /// Saves the file to `file_path`, replacing an existing file.
+    ///
+    /// The body is written to a temporary file in the same folder, which is then moved to
+    /// `file_path`. If the upload fails, the existing file is left unchanged.
+    ///
+    /// # Errors
+    /// - `413 Payload Too Large`: the body exceeds the limit.
     ///
     /// # Example
     /// ```no_run
@@ -98,20 +112,10 @@ impl<B: Body<Data = Bytes, Error = Error> + Unpin> FileStream<B> {
     /// ```
     #[inline]
     pub async fn save_as(self, file_path: impl AsRef<Path>) -> Result<(), Error> {
-        let file = tokio::fs::File::create(file_path).await?;
+        let file_path = file_path.as_ref().to_owned();
+        let stream = self.into_stream().map_err(io::Error::from);
 
-        let mut writer = BufWriter::new(file);
-        let mut stream = self.stream;
-
-        // A body that fails to read - a `413` for one over the body limit - fails with its
-        // own status and message
-        while let Some(frame) = stream.frame().await {
-            let Ok(chunk) = frame?.into_data() else {
-                break;
-            };
-            writer.write_all(&chunk).await?
-        }
-        writer.flush().map_err(FileStreamError::flush_error).await
+        Ok(save_stream(stream, file_path, TempPath::persist).await?)
     }
 
     /// Consumes file stream into raw bytes stream
@@ -161,11 +165,6 @@ struct FileStreamError;
 
 impl FileStreamError {
     #[inline]
-    fn flush_error(error: std::io::Error) -> Error {
-        Error::client_error(format!("File Stream error: {error}"))
-    }
-
-    #[inline]
     fn missing_name() -> Error {
         Error::client_error(
             "File Stream error: file name is missing in the \"Content-Disposition\" header",
@@ -180,6 +179,7 @@ impl FileStreamError {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Error;
     use crate::headers::CONTENT_DISPOSITION;
     use crate::http::body::HttpBody;
     use crate::http::endpoints::args::file::FileStream;
@@ -289,6 +289,46 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn it_does_not_overwrite_a_file_with_the_name_from_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+
+        let file = file_stream("attachment; filename=a.txt").await;
+        let err = file.save(dir.path()).await.unwrap_err();
+
+        assert_eq!(err.status(), 409);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn it_replaces_a_file_only_with_a_complete_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "the old content").unwrap();
+
+        let chunks = [Ok("part"), Err(Error::client_error("disconnected"))];
+        let body = HttpBody::stream(futures_util::stream::iter(chunks));
+        assert!(FileStream::new(None, body).save_as(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old content");
+        // The temporary file is removed
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let body = HttpBody::full("new");
+        FileStream::new(None, body).save_as(&path).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn it_does_not_tell_the_client_the_path_of_a_missing_folder() {
+        let file = file_stream("attachment; filename=a.txt").await;
+        let err = file.save("no/such/folder").await.unwrap_err();
+
+        assert_eq!(err.status(), 404);
+        assert!(!err.to_string().contains("folder"), "{err}");
     }
 
     #[tokio::test]

@@ -2610,6 +2610,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphasher"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3120,15 +3126,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
-dependencies = [
- "rand 0.10.4",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3217,7 +3214,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volga"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -3244,6 +3241,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha1",
+ "siphasher",
  "smallvec",
  "subtle",
  "tempfile",
@@ -3255,7 +3253,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trybuild",
- "twox-hash",
  "uuid",
  "volga-dev-cert",
  "volga-di",
@@ -3268,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "volga-dev-cert"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "rcgen",
  "serial_test",
@@ -3276,14 +3273,14 @@ dependencies = [
 
 [[package]]
 name = "volga-di"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "volga-macros"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3292,7 +3289,7 @@ dependencies = [
 
 [[package]]
 name = "volga-oauth-client"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3314,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "volga-oauth-core"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "http",
  "serde",
@@ -3323,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "volga-open-api"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "http",
  "mime",
@@ -3334,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "volga-rate-limiter"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "dashmap",
 ]

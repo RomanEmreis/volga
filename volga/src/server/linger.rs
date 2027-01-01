@@ -27,6 +27,9 @@
 //! shutdown has sent its `GOAWAY`, or on a connection error - so that a client still sending
 //! frames reads that `GOAWAY`, and learns which requests to retry, rather than a reset.
 //!
+//! The socket also holds the connection's permit of `max_connections`, so that a WebSocket,
+//! which outlives the connection task, counts towards the limit until it closes.
+//!
 //! Nothing here is gated on the protocol. With both enabled, the protocol is told from the
 //! first bytes the client sends, which is after the socket is wrapped, and a connection the
 //! client closes first - nearly every one, in either protocol - costs only the one allocation
@@ -41,7 +44,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
-    sync::oneshot,
+    sync::{OwnedSemaphorePermit, oneshot},
     time::{Instant, timeout},
 };
 
@@ -64,20 +67,23 @@ pub(crate) struct LingeringStream {
     /// Set once the client has closed its side: nothing is left to arrive, so nothing is left
     /// to linger for
     peer_closed: bool,
-    hand_back: Option<oneshot::Sender<TcpStream>>,
+    /// The place under the connection limit, `None` if there is no limit
+    permit: Option<OwnedSemaphorePermit>,
+    hand_back: Option<oneshot::Sender<(TcpStream, Option<OwnedSemaphorePermit>)>>,
 }
 
 /// The connection task's side of a [`LingeringStream`]
 #[derive(Debug)]
-pub(crate) struct Linger(oneshot::Receiver<TcpStream>);
+pub(crate) struct Linger(oneshot::Receiver<(TcpStream, Option<OwnedSemaphorePermit>)>);
 
 impl LingeringStream {
     /// Wraps `stream`, along with the [`Linger`] that closes it once the connection is done
-    pub(crate) fn new(stream: TcpStream) -> (Self, Linger) {
+    pub(crate) fn new(stream: TcpStream, permit: Option<OwnedSemaphorePermit>) -> (Self, Linger) {
         let (hand_back, linger) = oneshot::channel();
         let stream = Self {
             stream: Some(stream),
             peer_closed: false,
+            permit,
             hand_back: Some(hand_back),
         };
 
@@ -102,7 +108,7 @@ impl Drop for LingeringStream {
         if let (Some(stream), Some(hand_back)) = (self.stream.take(), self.hand_back.take()) {
             // Nobody waits for it once the connection task is gone - a connection closed
             // when the shutdown ran out of time - and the socket is closed right here
-            let _ = hand_back.send(stream);
+            let _ = hand_back.send((stream, self.permit.take()));
         }
     }
 }
@@ -180,7 +186,7 @@ impl Linger {
 
     /// Lingers for `total` at most, and for `idle` at most since the client last sent anything
     async fn close_within(mut self, total: Duration, idle: Duration) {
-        let Ok(mut stream) = self.0.try_recv() else {
+        let Ok((mut stream, _permit)) = self.0.try_recv() else {
             return;
         };
 
@@ -208,7 +214,8 @@ impl Linger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::sync::Arc;
+    use tokio::{net::TcpListener, sync::Semaphore};
 
     /// A connected pair: the server's side wrapped, along with its `Linger`, and the client's
     async fn connected() -> (LingeringStream, Linger, TcpStream) {
@@ -217,7 +224,7 @@ mod tests {
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
-        let (server, linger) = LingeringStream::new(server);
+        let (server, linger) = LingeringStream::new(server, None);
 
         (server, linger, client)
     }
@@ -241,6 +248,20 @@ mod tests {
         drop(server);
 
         assert!(linger.0.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn it_releases_the_permit_after_lingering() {
+        let (mut server, linger, client) = connected().await;
+        let limit = Arc::new(Semaphore::new(1));
+        server.permit = Some(Arc::clone(&limit).try_acquire_owned().unwrap());
+
+        drop(server);
+        assert_eq!(limit.available_permits(), 0);
+
+        drop(client);
+        linger.close().await;
+        assert_eq!(limit.available_permits(), 1);
     }
 
     #[tokio::test]
