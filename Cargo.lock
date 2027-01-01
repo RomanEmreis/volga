@@ -2610,6 +2610,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphasher"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3235,6 +3241,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha1",
+ "siphasher",
  "smallvec",
  "subtle",
  "tempfile",

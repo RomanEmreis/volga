@@ -8,10 +8,11 @@ use crate::{
     middleware::{HttpContext, Middleware, NextFn},
     routing::{Route, RouteGroup},
 };
+use siphasher::{sip::SipHasher13, sip128};
 use smallvec::SmallVec;
 use std::fmt::{self, Debug};
 use std::{
-    hash::{BuildHasher, Hash, RandomState},
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::LazyLock,
 };
@@ -43,6 +44,7 @@ mod trusted_proxy;
 const MAX_FORWARDED_IPS: usize = 16;
 const MAX_FORWARDED_HEADER_LEN: usize = 2 * 1024;
 const DEFAULT_POLICIES_COUNT: usize = 4;
+const MIN_SECRET_LEN: usize = 16;
 const RATE_LIMIT_ERROR_MSG: &str = "Rate limit exceeded. Try again later.";
 
 /// A tuple representing a named policy entry: `(policy_name, limiter)`.
@@ -80,6 +82,26 @@ pub(crate) struct GlobalRateLimiter {
     default_gcra: Option<GcraRateLimiter>,
     /// Named GCRA rate limiters
     named_gcra: SmallVec<[PolicyEntry<GcraRateLimiter>; DEFAULT_POLICIES_COUNT]>,
+
+    /// Hashes partition keys, `None` when no secret is set
+    key_hasher: Option<KeyHasher>,
+}
+
+/// Hashes partition keys with the secret of [`App::with_rate_limit_secret`]
+struct KeyHasher(SipHasher13);
+
+impl KeyHasher {
+    /// Creates a hasher whose 16-byte key is derived from a secret of any length
+    fn new(secret: &[u8]) -> Self {
+        let key = sip128::SipHasher13::new().hash(secret).as_bytes();
+        Self(SipHasher13::new_with_key(&key))
+    }
+}
+
+impl Debug for KeyHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyHasher(..)")
+    }
 }
 
 impl GlobalRateLimiter {
@@ -499,6 +521,48 @@ impl App {
         } else {
             Some(proxies)
         };
+        self
+    }
+
+    /// Sets the secret that the keys of [`by`] are hashed with.
+    ///
+    /// By default, the secret is random in each process, so the same client has a different key
+    /// in each of them. Set a common secret if several processes share the store of a limiter,
+    /// for example in Redis. The policies of [`App`] keep their state in memory and work without
+    /// one.
+    ///
+    /// # Security
+    ///
+    /// A client that knows the secret can find an address or a name with the same key as another
+    /// client and use up the limit of that client. Generate the secret randomly and keep it out
+    /// of the source code.
+    ///
+    /// # Panics
+    ///
+    /// If `secret` is shorter than 16 bytes.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use volga::App;
+    ///
+    /// # fn main() -> Result<(), std::env::VarError> {
+    /// let secret = std::env::var("RATE_LIMIT_SECRET")?;
+    /// let app = App::new().with_rate_limit_secret(secret);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ## See also
+    ///
+    /// - [`RateLimitKey::extract`] - the key of a request, for a limiter of your own
+    pub fn with_rate_limit_secret(mut self, secret: impl AsRef<[u8]>) -> Self {
+        let secret = secret.as_ref();
+        assert!(
+            secret.len() >= MIN_SECRET_LEN,
+            "the rate limit secret must be at least {MIN_SECRET_LEN} bytes long"
+        );
+        self.rate_limiter.get_or_insert_default().key_hasher = Some(KeyHasher::new(secret));
         self
     }
 
@@ -1300,16 +1364,30 @@ async fn check_gcra(ctx: HttpContext, binding: RateLimitBinding, next: NextFn) -
 #[inline]
 fn extract_partition_key_from_ip(req: &HttpRequest) -> Result<u64, Error> {
     let ip = req.extract::<ClientIp>()?;
-    let client_ip = extract_client_ip(req, ip.into_inner());
-    Ok(stable_hash(&client_ip))
+    Ok(ip_key(req, extract_client_ip(req, ip.into_inner())))
 }
 
-/// Hashes `value` with a key that is random per process, so that a client cannot find a value
-/// with the same hash as another client's
 #[inline]
-fn stable_hash<T: Hash + ?Sized>(value: &T) -> u64 {
-    static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    STATE.hash_one(value)
+fn ip_key(req: &HttpRequest, ip: IpAddr) -> u64 {
+    match ip {
+        IpAddr::V4(ip) => partition_key(req, &ip.octets()),
+        IpAddr::V6(ip) => partition_key(req, &ip.octets()),
+    }
+}
+
+/// Hashes `value` with the secret of the app, or with a random one of the process if none is
+/// set, so that a client cannot find a value with the same key as another client.
+///
+/// Takes bytes because the `Hash` of a type can differ between platforms and Rust versions.
+#[inline]
+fn partition_key(req: &HttpRequest, value: &[u8]) -> u64 {
+    static RANDOM: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+    let limiter = req.scope().and_then(|scope| scope.rate_limiter.as_ref());
+    match limiter.and_then(|limiter| limiter.key_hasher.as_ref()) {
+        Some(KeyHasher(hasher)) => hasher.hash(value),
+        None => RANDOM.hash_one(value),
+    }
 }
 
 /// Resolves the client address: the first hop that is not a trusted proxy.
@@ -1459,7 +1537,7 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1472,7 +1550,7 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1485,7 +1563,7 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1497,7 +1575,7 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
         assert_eq!(
             client_ip_from(&[("x-forwarded-for", "192.0.2.1"), forged]),
             IpAddr::from([192, 0, 2, 1])
@@ -1536,7 +1614,7 @@ mod tests {
 
         let key = extract_partition_key_from_ip(&req).unwrap();
 
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1548,7 +1626,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1560,7 +1638,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&"2001:db8::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(key, ip_key(&req, "2001:db8::1".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -1572,7 +1650,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1584,7 +1662,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&"2001:db8::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(key, ip_key(&req, "2001:db8::1".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -1596,7 +1674,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1608,7 +1686,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1620,7 +1698,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     /// Reads the address of the client from the given header lines, behind the trusted proxies
@@ -1729,7 +1807,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1756,7 +1834,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1772,7 +1850,7 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
@@ -1783,7 +1861,7 @@ mod tests {
             .insert(HeaderName::from_static("forwarded"), huge.parse().unwrap());
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(127_u32.into())));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(127_u32.into())));
     }
 
     #[test]
@@ -1802,18 +1880,65 @@ mod tests {
         );
 
         let key = extract_partition_key_from_ip(&req).unwrap();
-        assert_eq!(key, stable_hash(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert_eq!(key, ip_key(&req, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 
     #[test]
-    fn it_tests_stable_hash() {
+    fn it_hashes_keys_with_a_random_secret_by_default() {
         use std::hash::{BuildHasherDefault, DefaultHasher};
 
-        let ip = IpAddr::V4(127_u32.into());
+        let req = create_request();
         let unkeyed = BuildHasherDefault::<DefaultHasher>::default();
 
-        assert_eq!(stable_hash(&ip), stable_hash(&ip));
-        assert_ne!(stable_hash(&ip), unkeyed.hash_one(ip));
+        assert_eq!(
+            partition_key(&req, b"client"),
+            partition_key(&req, b"client")
+        );
+        assert_ne!(
+            partition_key(&req, b"client"),
+            unkeyed.hash_one(b"client".as_slice())
+        );
+    }
+
+    fn create_request_with_secret(secret: &str) -> HttpRequest {
+        use crate::http::request_scope::HttpRequestScope;
+
+        let app = App::new().with_rate_limit_secret(secret);
+        create_request().with_scope(HttpRequestScope {
+            rate_limiter: app.rate_limiter.map(Arc::new),
+            ..HttpRequestScope::default()
+        })
+    }
+
+    #[test]
+    fn it_hashes_keys_with_the_secret_of_the_app() {
+        let req = create_request_with_secret("0123456789abcdef");
+        let other = create_request_with_secret("0123456789abcdeF");
+
+        // Instances of different versions share a store, so these values must not change
+        assert_eq!(
+            ip_key(&req, [192, 0, 2, 1].into()),
+            4_223_974_761_104_980_826
+        );
+        assert_eq!(partition_key(&req, b"client"), 9_899_948_723_825_872_930);
+
+        assert_ne!(
+            partition_key(&req, b"client"),
+            partition_key(&other, b"client")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at least 16 bytes")]
+    fn it_refuses_a_short_secret() {
+        let _ = App::new().with_rate_limit_secret("0123456789abcde");
+    }
+
+    #[test]
+    fn it_does_not_print_the_secret() {
+        let app = App::new().with_rate_limit_secret("0123456789abcdef");
+
+        assert!(format!("{app:?}").contains("KeyHasher(..)"));
     }
 
     #[test]

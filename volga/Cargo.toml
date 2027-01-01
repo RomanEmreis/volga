@@ -45,6 +45,7 @@ multer = { version = "3.1.0", optional = true }
 rand = { version = "0.10.4", optional = true }
 reqwest = { workspace = true, optional = true }
 sha1 = { version = "0.11.0", optional = true }
+siphasher = { version = "1.0.6", default-features = false, optional = true }
 subtle = { version = "2.6.1", default-features = false, optional = true }
 tempfile.workspace = true
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12", "aws-lc-rs"], optional = true }
@@ -122,7 +123,7 @@ middleware = []
 multipart = ["dep:multer", "dep:rand"]
 openapi = ["dep:sha1", "dep:volga-open-api"]
 problem-details = ["serde/derive", "volga-open-api?/problem-details"]
-rate-limiting = ["dep:volga-rate-limiter", "middleware"]
+rate-limiting = ["dep:siphasher", "dep:volga-rate-limiter", "middleware"]
 static-files = ["dep:sha1", "middleware"]
 tls = ["dep:tokio-rustls", "tokio-rustls?/tls12", "tokio-rustls?/aws-lc-rs"]
 tracing = ["dep:tracing"]
