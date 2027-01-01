@@ -37,8 +37,8 @@ description, the changelog and releases.
   fuzzing.
 - [Testing](docs/contributing/testing.md): where tests go, `TestServer`, compile-fail tests,
   coverage.
-- [Code style](docs/contributing/code-style.md): lints, Rust and async rules, dependencies,
-  characters.
+- [Code style](docs/contributing/code-style.md): lints, Rust and async rules, comments,
+  dependencies, characters.
 - [Documentation](docs/contributing/documentation.md): where each kind of documentation lives,
   and how doc comments are written.
 - [Architecture](docs/architecture.md) and [Design](docs/design/README.md): where the code lives,
