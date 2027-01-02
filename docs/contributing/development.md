@@ -70,6 +70,12 @@ The `CI` workflow (`.github/workflows/rust.yml`) runs on every pull request to `
 A change to documentation alone skips the build, lint and test jobs. The `Fuzz` workflow builds
 the fuzz targets and runs a short smoke fuzz on every pull request.
 
+Every action in `.github/workflows/` is pinned to a full commit SHA, with its version in a
+comment: a tag or a branch can be moved to other code, a commit cannot. Dependabot
+(`.github/dependabot.yml`) opens one pull request a month with the updates. To update one by
+hand, change the SHA and the comment together, and check that the SHA is the commit of that
+version in the action's own repository.
+
 ## Fuzzing
 
 Volga uses `cargo-fuzz` (libFuzzer) with deterministic, bounded fuzz targets. The harnesses use

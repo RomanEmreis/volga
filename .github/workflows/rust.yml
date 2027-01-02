@@ -42,7 +42,7 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
       deps: ${{ steps.diff.outputs.deps }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # A pull request checks out the merge commit GitHub tests, and its first parent
           # is the base branch as it stands - so the two commits are all the diff needs
@@ -98,7 +98,7 @@ jobs:
   format_check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -129,7 +129,7 @@ jobs:
     if: ${{ !cancelled() && needs.format_check.result == 'success' && needs.changes.outputs.code != 'false' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
@@ -152,7 +152,7 @@ jobs:
     # its own - what this asserts is that our own line is among them, and therefore the
     # first thing the reader sees.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check that a missing HTTP transport is refused, and says why
         run: |
           check() {
@@ -183,11 +183,11 @@ jobs:
     # badge) is otherwise never exercised. `--all-targets` pulls in dev-dependencies,
     # which is where an MSRV regression is most likely to sneak in.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Read MSRV from the workspace manifest
         id: msrv
         run: echo "version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - name: Check the published crates on MSRV
@@ -202,7 +202,7 @@ jobs:
     # and a dependency bump can leave an example behind without failing CI.
     # `--workspace` overrides `default-members` and covers every member.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check the entire workspace, examples included
         run: cargo check --locked --workspace --all-features --all-targets
 
@@ -220,10 +220,10 @@ jobs:
       checks: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Security audit
         if: ${{ needs.changes.outputs.deps != 'false' }}
-        uses: rustsec/audit-check@v2
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -233,7 +233,7 @@ jobs:
     if: ${{ !cancelled() && needs.format_check.result == 'success' && needs.changes.outputs.code != 'false' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -251,7 +251,7 @@ jobs:
     needs: [clippy_check, doc_check]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build
         run: cargo build --locked
         
@@ -261,7 +261,7 @@ jobs:
     needs: build
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Build
       run: cargo build --locked
     - name: Run tests - Full
@@ -310,7 +310,7 @@ jobs:
       AWS_LC_SYS_PREBUILT_NASM: 1
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Run tests - Full
@@ -320,7 +320,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install tarpaulin
         run: cargo install cargo-tarpaulin
       - name: Code coverage check

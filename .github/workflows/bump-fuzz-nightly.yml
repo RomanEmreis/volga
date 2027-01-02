@@ -33,7 +33,7 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve the latest nightly
         id: nightly
@@ -69,7 +69,7 @@ jobs:
       # Install the exact toolchain the pin now names, so every check below runs on the
       # toolchain fuzz.yml will pick up - not on whatever `nightly` happens to resolve to.
       # A pin naming a toolchain that does not exist fails here, before any PR is opened.
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         if: steps.pin.outputs.changed == 'true'
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
@@ -107,7 +107,7 @@ jobs:
 
       - name: Open bump PR
         if: steps.pin.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
         with:
           branch: chore/bump-fuzz-nightly
           # main requires signed commits (the `required_signatures` rule), and that applies
