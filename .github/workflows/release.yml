@@ -8,56 +8,81 @@ on:
       ref:
         description: "Tag/branch/SHA to publish from"
         required: true
+
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  publish:
-    environment: CICD
+  # Builds the packages that `publish` uploads. This runs the build scripts and the macros
+  # of every dependency, so the job has no credentials.
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.release.tag_name || inputs.ref }}
-          
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+
+      # The default members are the published crates
+      - name: Build the crates from their packages
+        run: cargo package --locked
+
+  # Gets a short-lived crates.io token through trusted publishing and uploads the packages.
+  # `--no-verify` keeps the code of the dependencies out of this job.
+  publish:
+    environment: release
+    runs-on: ubuntu-latest
+    needs: verify
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref }}
+          persist-credentials: false
+
+      - name: Get a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish crates
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         shell: bash
         run: |
           set -euo pipefail
-          
+
+          # Returns once the version is in the index, where the next crate needs it
           publish() {
-            local manifest="$1"
-            echo "==> Publishing: $manifest"
-            cargo publish --dry-run --manifest-path "$manifest" >/dev/null
-          
+            local crate="$1"
+            echo "==> Publishing: $crate"
+
             set +e
-            out=$(cargo publish --token "$CARGO_REGISTRY_TOKEN" --manifest-path "$manifest" 2>&1)
+            out=$(cargo publish --locked --no-verify -p "$crate" 2>&1)
             code=$?
             set -e
-          
+
             if [ $code -eq 0 ]; then
-              echo "Published: $manifest"
+              echo "Published: $crate"
             else
               if echo "$out" | grep -qiE "already (uploaded|exists)"; then
-                echo "Skip (already published): $manifest"
+                echo "Skip (already published): $crate"
               else
                 echo "$out"
                 exit $code
               fi
             fi
-          
-            sleep 30
           }
-          
-          publish volga-macros/Cargo.toml
-          publish volga-di/Cargo.toml
-          publish volga-dev-cert/Cargo.toml
-          publish volga-rate-limiter/Cargo.toml
-          publish volga-open-api/Cargo.toml
-          publish volga-oauth-core/Cargo.toml
-          publish volga-oauth-client/Cargo.toml
-          publish volga/Cargo.toml
+
+          publish volga-macros
+          publish volga-di
+          publish volga-dev-cert
+          publish volga-rate-limiter
+          publish volga-open-api
+          publish volga-oauth-core
+          publish volga-oauth-client
+          publish volga

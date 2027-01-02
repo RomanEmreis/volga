@@ -29,7 +29,7 @@ jobs:
     outputs:
       toolchain: ${{ steps.read.outputs.toolchain }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Read the pinned nightly
         id: read
         run: |
@@ -47,8 +47,8 @@ jobs:
     env:
       RUST_NIGHTLY: ${{ needs.pin.outputs.toolchain }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
       - name: Install cargo-fuzz
@@ -71,8 +71,8 @@ jobs:
     env:
       RUST_NIGHTLY: ${{ needs.pin.outputs.toolchain }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
       - name: Install cargo-fuzz
@@ -103,8 +103,8 @@ jobs:
           - target: fuzz_static_path
             max_len: 1024
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
       - name: Install cargo-fuzz

@@ -1,0 +1,17 @@
+# Keeps the pinned actions current: a pin to a commit gets no fixes on its own, and GitHub sends
+# no security alerts for it. Crates are left to `cargo audit`, which CI runs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # A release that turns out to be compromised is usually found within days
+    cooldown:
+      default-days: 7
+    # One pull request for all of them
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore(ci)
